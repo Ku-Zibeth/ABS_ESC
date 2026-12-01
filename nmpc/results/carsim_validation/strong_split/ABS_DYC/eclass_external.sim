@@ -1,0 +1,18 @@
+SIMFILE
+FILEBASE F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim
+INPUT F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\eclass_input.par
+INPUTARCHIVE F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim_all.par
+ECHO F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim_echo.par
+FINAL F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim_end.par
+LOGFILE F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim_log.txt
+ERDFILE F:\Research\Program\ABSESC\nmpc\results\carsim_validation\strong_split\ABS_DYC\carsim.vs
+PROGDIR F:\CarSim\CarSim2024.1_Prog
+DATADIR F:\CarSim\CarSim2024.1_Data
+PRODUCT_ID CarSim
+PRODUCT_VER 2024.1
+VEHICLE_CODE i_i
+EXT_MODEL_STEP 0.0005
+PORTS_IMP 17
+PORTS_EXP 56
+DLLFILE F:\CarSim\CarSim2024.1_Prog\Programs\solvers\carsim_64.dll
+END
