@@ -1,28 +1,137 @@
-function result = runEclassCarSim(caseId, mode, outputRoot)
+function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, recordDiagnostics, predictionSubsteps, predictionVariant, handoverClearance_m, corridorReserve_m, corridorTrigger_m, experiment)
 %RUNECLASSCARSIM Compare the five-input NMPC with baselines on CarSim 2024.1.
 % Call once per MATLAB process. The output contains the generated .sim/.par,
 % native solver results, controller requests, measured forces, and stop outcome.
+% An explicit handover speed runs an NMPC ablation in a separate directory.
+% "NMPC 2WS" fixes rear steering at zero. Set recordDiagnostics for P0 logs.
+% With diagnostics enabled, Solve_s includes re-evaluation of the saved plan.
+% An explicit predictionSubsteps value runs a separate discretization test.
+% "wheel" checks the predicted wheel residual. "wheel_handover" also previews
+% the latched ABS+DYC handover with a 0.10 m predicted body-clearance reserve.
+% Pass handoverClearance_m to vary that reserve in a separate experiment.
+% "wheel_corridor" adds a horizon-wide body constraint with one common slack.
+% "wheel_corridor_triggered" activates it when the wheel plan's predicted
+% clearance reaches corridorTrigger_m, then keeps it active until handover.
+% Corridor experiments add slack repair, then clearance-based plan selection
+% with feedback fallback, then ABS+DYC handover preview.
+% A case ID such as muL_020_muR_100_v_050 sets the two nominal road coefficients
+% in hundredths and the initial speed in km/h.
 arguments
     caseId (1,1) string
     mode (1,1) string
     outputRoot (1,1) string = fullfile(fileparts(mfilename('fullpath')), 'results', 'carsim_validation')
+    handoverSpeed_kmh (1,1) double = NaN
+    recordDiagnostics (1,1) logical = false
+    predictionSubsteps (1,1) double = NaN
+    predictionVariant (1,1) string {mustBeMember(predictionVariant, ...
+        ["legacy","wheel","wheel_handover","wheel_corridor","wheel_corridor_triggered"])} = "legacy"
+    handoverClearance_m (1,1) double = NaN
+    corridorReserve_m (1,1) double = NaN
+    corridorTrigger_m (1,1) double = NaN
+    experiment (1,1) string {mustBeMember(experiment, ...
+        ["baseline","repair","repair_feedback","repair_feedback_handover"])} = "baseline"
 end
-assert(ismember(mode,["ABS","ABS+DYC","NMPC"]),'Unknown controller mode.');
+assert(ismember(mode,["ABS","ABS+DYC","NMPC","NMPC 2WS"]),'Unknown controller mode.');
+useNmpc = ismember(mode,["NMPC","NMPC 2WS"]);
+recordDiagnostics = recordDiagnostics && useNmpc;
+triggeredCorridor = predictionVariant=="wheel_corridor_triggered";
+usesCorridor = triggeredCorridor || predictionVariant=="wheel_corridor";
 [road,opt] = eclassSplitMuScenario();
+if mode == "NMPC 2WS"
+    opt.rearSteering = false;
+end
 switch caseId
     case "strong_split"
         road.muLeft = 0.20; road.muRight = 1.00;
+    case "strong_split_reversed"
+        road.muLeft = 1.00; road.muRight = 0.20;
     case "uniform_high"
         road.muLeft = 0.85; road.muRight = 0.85;
+    case "uniform_low"
+        road.muLeft = 0.30; road.muRight = 0.30;
+    case "uniform_low_020"
+        road.muLeft = 0.20; road.muRight = 0.20;
+        opt.initialSpeed = 50/3.6;
+        opt.distanceScale = opt.initialSpeed^2/(2*opt.tailDecel);
     case "near_uniform_left_low"
         road.muLeft = 0.80; road.muRight = 0.90;
     case "near_uniform_right_low"
         road.muLeft = 0.90; road.muRight = 0.80;
     otherwise
-        error('Unknown CarSim test case: %s.',caseId);
+        grid = regexp(char(caseId),'^muL_(\d{3})_muR_(\d{3})_v_(\d{3})$','tokens','once');
+        assert(~isempty(grid),'Unknown CarSim test case: %s.',caseId);
+        values = str2double(grid);
+        assert(all(values(1:2)>=20 & values(1:2)<=100) && values(3)>opt.stopSpeed*3.6, ...
+            'Grid friction must be between 0.20 and 1.00 and speed must exceed the stopping threshold.');
+        road.muLeft = values(1)/100;
+        road.muRight = values(2)/100;
+        opt.initialSpeed = values(3)/3.6;
+        opt.distanceScale = opt.initialSpeed^2/(2*opt.tailDecel);
 end
 p = eclass7DoFParameters();
-caseDir = fullfile(outputRoot,caseId,replace(mode,'+','_'));
+modeDirectory = replace(mode,["+"," "],"_");
+if ~isnan(handoverSpeed_kmh)
+    assert(useNmpc && isfinite(handoverSpeed_kmh) && ...
+        handoverSpeed_kmh >= p.absMinSpeed*3.6-1e-8 && handoverSpeed_kmh < opt.initialSpeed*3.6, ...
+        'Select an NMPC handover speed between the ABS cutoff and the initial speed.');
+    opt.lowSpeedHandover = handoverSpeed_kmh/3.6;
+    modeDirectory = modeDirectory + "_handover_" + string(handoverSpeed_kmh);
+end
+assert(~useNmpc || opt.initialSpeed>opt.lowSpeedHandover,'Braking must start above the NMPC handover speed.');
+if ~isnan(predictionSubsteps)
+    assert(useNmpc && isfinite(predictionSubsteps) && predictionSubsteps>0 && ...
+        predictionSubsteps==fix(predictionSubsteps), 'Select a positive integer NMPC prediction substep count.');
+    opt.predictionSubsteps = predictionSubsteps;
+    opt.compareFeedbackBaseline = recordDiagnostics;
+    modeDirectory = modeDirectory + "_pred" + string(predictionSubsteps);
+end
+if predictionVariant ~= "legacy"
+    assert(useNmpc,'Select an NMPC controller for a prediction variant.');
+    opt.wheelResidualTolerance = 1e-3; % rad/s at each accepted wheel substep.
+    opt.compareFeedbackBaseline = recordDiagnostics;
+    modeDirectory = modeDirectory + "_" + predictionVariant;
+    if predictionVariant == "wheel_handover"
+        opt.handoverClearance = 0.10;
+    elseif usesCorridor
+        opt.corridorReserve = 0.05;
+        opt.corridorSlackWeight = 200; % Linear price per ey-scale of relaxed reserve.
+    end
+end
+if experiment ~= "baseline"
+    assert(usesCorridor,'Select a corridor variant for this experiment.');
+    opt.repairCorridorSlack = true;
+    if experiment ~= "repair"
+        opt.selectByClearance = true;
+    end
+    if experiment == "repair_feedback_handover"
+        opt.handoverClearance = 0.10;
+    end
+    modeDirectory = modeDirectory + "_" + experiment;
+end
+if ~isnan(handoverClearance_m)
+    assert(isfield(opt,'handoverClearance') && isfinite(handoverClearance_m) && handoverClearance_m>=0, ...
+        'Set a nonnegative clearance reserve in a variant with handover preview.');
+    opt.handoverClearance = handoverClearance_m;
+    modeDirectory = modeDirectory + "_margin" + string(handoverClearance_m);
+end
+if ~isnan(corridorReserve_m)
+    assert(usesCorridor && isfinite(corridorReserve_m) && corridorReserve_m>=0, ...
+        'Set a nonnegative body reserve in a corridor variant.');
+    opt.corridorReserve = corridorReserve_m;
+    modeDirectory = modeDirectory + "_reserve" + string(corridorReserve_m);
+end
+if triggeredCorridor
+    opt.corridorTrigger = 0.08;
+    if ~isnan(corridorTrigger_m)
+        assert(isfinite(corridorTrigger_m) && corridorTrigger_m>=0,'Set a nonnegative corridor trigger.');
+        opt.corridorTrigger = corridorTrigger_m;
+        modeDirectory = modeDirectory + "_trigger" + string(corridorTrigger_m);
+    end
+    wheelOptions = rmfield(opt,{'corridorReserve','corridorSlackWeight','corridorTrigger'});
+else
+    assert(isnan(corridorTrigger_m),'Select wheel_corridor_triggered to set a corridor trigger.');
+end
+caseDir = fullfile(outputRoot,caseId,modeDirectory);
 frontGuess = deg2rad(1.42);
 [vs,io] = prepareEclassCarSim(caseDir,'F:\CarSim',opt.initialSpeed,road,frontGuess);
 cleanup = onCleanup(@()vs.Close());
@@ -34,7 +143,7 @@ anchor = struct('x',data(5),'y',data(6), 'tangent',deg2rad(data(4))+atan2(data(2
                 'radius',1/road.curvature);
 startSpeed = hypot(data(1),data(2));
 targetYaw = rad2deg((startSpeed/3.6)*road.curvature);
-assert(abs(startSpeed-opt.initialSpeed*3.6)<0.65 && abs(data(3)-targetYaw)<0.65, ...
+assert(abs(startSpeed-opt.initialSpeed*3.6)<0.65 && abs(data(3)-targetYaw)<0.65,'EclassCarSim:PreBrakeCondition', ...
     'Pre-brake condition differs from nominal (speed %.3f km/h, yaw %.3f vs %.3f deg/s).',startSpeed,data(3),targetYaw);
 fprintf('%s %s: at brake onset %.2f km/h, yaw %.2f deg/s, front request %.3f deg.\n', ...
     caseId,mode,startSpeed,data(3),rad2deg(front));
@@ -46,6 +155,13 @@ run = struct('mode',mode, 't',zeros(1,maxSamples), 'x',zeros(15,maxSamples), ...
     'requested',zeros(5,maxSamples), 'guard',false(4,maxSamples));
 run.HandoverTime_s = NaN;
 solverLog = zeros(4,ceil(opt.maxTime/opt.sampleTime));
+if triggeredCorridor
+    run.CorridorActivationTime_s = NaN;
+    corridorLog = nan(3,size(solverLog,2));
+end
+if recordDiagnostics
+    diagnosticLog = cell(size(solverLog,2),1);
+end
 applied = zeros(5,1);
 requested = zeros(5,1);
 warm = [];
@@ -63,16 +179,52 @@ for i = 1:maxSamples
     if any(aboveAbs), peakSlip = max(peakSlip,max(obs.lambda(aboveAbs))); end
     if i == maxSamples || speed <= opt.stopSpeed, break; end
 
-    if mode == "NMPC" && speed <= opt.lowSpeedHandover && isnan(run.HandoverTime_s)
+    if useNmpc && speed <= opt.lowSpeedHandover && isnan(run.HandoverTime_s)
         run.HandoverTime_s = run.t(i);
     end
-    nmpcActive = mode == "NMPC" && isnan(run.HandoverTime_s);
+    nmpcActive = useNmpc && isnan(run.HandoverTime_s);
     if nmpcActive && mod(i-1,opt.plantSubsteps)==0
         baseline = eclassBrakeBaseline(state,front,road,p,true,obs);
         clock = tic;
-        [requested,warm,status] = eclassNmpcMove(state,frontPreview,road,p,opt,warm,baseline);
+        proposalClearance = NaN;
+        if triggeredCorridor && isnan(run.CorridorActivationTime_s)
+            [requested,proposedWarm,status,detail] = ...
+                eclassNmpcMove(state,frontPreview,road,p,wheelOptions,warm,baseline);
+            proposalClearance = detail.prediction.minimumClearance(1);
+            if isfinite(proposalClearance) && proposalClearance>opt.corridorTrigger
+                warm = proposedWarm;
+            else
+                run.CorridorActivationTime_s = run.t(i);
+                % Use the plan evaluated at this state to seed the constrained
+                % re-solve before a command is sent to the plant.
+                warm = detail.sequence(:);
+            end
+        end
+        corridorActive = triggeredCorridor && isfinite(run.CorridorActivationTime_s);
+        if ~triggeredCorridor || corridorActive
+            if recordDiagnostics
+                [requested,warm,status,detail] = eclassNmpcMove(state,frontPreview,road,p,opt,warm,baseline);
+            else
+                [requested,warm,status] = eclassNmpcMove(state,frontPreview,road,p,opt,warm,baseline);
+            end
+        end
         j = j+1;
         solverLog(:,j) = [toc(clock);status.exitFlag;status.iterations;status.accepted];
+        if triggeredCorridor
+            corridorLog(:,j) = [i;proposalClearance;corridorActive];
+        end
+        if recordDiagnostics
+            detail.sample = i;
+            detail.absDyc = baseline;
+            detail.abs = eclassBrakeBaseline(state,front,road,p,false,obs);
+            if triggeredCorridor
+                if ~corridorActive
+                    detail.corridor = [];
+                end
+                detail = orderfields(detail);
+            end
+            diagnosticLog{j} = detail;
+        end
     elseif ~nmpcActive
         requested = eclassBrakeBaseline(state,front,road,p,mode~="ABS",obs);
     end
@@ -108,6 +260,13 @@ for k = 1:numel(fields)
     run.(name) = run.(name)(:,1:i);
 end
 run.solver = array2table(solverLog(:,1:j).','VariableNames',{'Solve_s','ExitFlag','Iterations','Accepted'});
+if triggeredCorridor
+    run.corridorTrigger = table(corridorLog(1,1:j).',corridorLog(2,1:j).',logical(corridorLog(3,1:j).'), ...
+        'VariableNames',{'Sample','ProposalClearance_m','Active'});
+end
+if recordDiagnostics
+    run.diagnostics = vertcat(diagnosticLog{1:j});
+end
 outcome = eclassStopOutcome(run,road,opt,p);
 assert(all(isfinite(run.x),'all') && all(diff(run.t)>0),'Incomplete CarSim trajectory.');
 beta = atan2(run.x(2,:),max(run.x(1,:),p.slipSpeedFloor));
@@ -124,7 +283,9 @@ result.options = opt;
 result.channels = io.exports;
 result.curveOrigin = anchor;
 result.nativeStep = vs.StepSize;
-save(fullfile(caseDir,'eclassCarSimResult.mat'),'result');
+pendingResult = tempname(caseDir)+".mat";
+save(pendingResult,'result');
+movefile(pendingResult,fullfile(caseDir,'eclassCarSimResult.mat'),'f');
 disp(result.summary);
 end
 

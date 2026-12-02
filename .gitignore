@@ -1,0 +1,9 @@
+# CarSim and MATLAB simulation outputs, with selected experiment summaries.
+/nmpc/results/*
+!/nmpc/results/carsim_mu_grid_v50/
+/nmpc/results/carsim_mu_grid_v50/*
+!/nmpc/results/carsim_mu_grid_v50/eclassMuGridSummary.csv
+!/nmpc/results/carsim_mu_grid_v50/eclassMuGridMaps.png
+!/nmpc/results/carsim_mu_grid_v50_followup/
+/nmpc/results/carsim_mu_grid_v50_followup/*
+!/nmpc/results/carsim_mu_grid_v50_followup/eclassCorridorExperiments.csv

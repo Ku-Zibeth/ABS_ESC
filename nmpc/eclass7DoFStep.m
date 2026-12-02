@@ -1,9 +1,13 @@
-function [next, out] = eclass7DoFStep(state, command, frontSteer, road, p, dt)
+function [next, out] = eclass7DoFStep(state, command, frontSteer, road, p, dt, wheelTolerance)
 %ECLASS7DOFSTEP Advance the E-Class 7DoF model using SI units.
 % state is [vx,vy,yawRate,omega(FL,FR,RL,RR),s,ey,epsi,rearAngle,Tb(4)]'.
 % command is [rearAngle,Tb(4)]'. Angles are left-positive and Tb is positive
 % for braking. Multiple state/command columns are independent predictions.
 % dt=0 returns forces and slip at the current state for feedback/diagnostics.
+% wheelTolerance optionally bounds the projected implicit residual in rad/s.
+if nargin < 7
+    wheelTolerance = [];
+end
 
 vx = state(1, :);
 vy = state(2, :);
@@ -46,21 +50,14 @@ torque = moveToward(state(12:15, :), requested, p.brakeRateDown*dt, p.brakeRateU
 
 newOmega = omega;
 if dt > 0
-    % Backward wheel step at frozen contact velocity. The implicit slope on
-    % the ascending force branch handles stiff wheel slip during stopping.
-    for i = 1:3
-        k = (vxWheel - p.radius .* newOmega) ./ slipDen;
-        h = 1e-4;
-        allFx = wheelForces([k, k+h], [alpha, alpha], [Fz, Fz], [mu, mu], p);
-        n = size(k, 2);
-        f = allFx(:, 1:n);
-        stiffness = max((f - allFx(:, n+1:end))/h, 0);
-        slope = 1 + dt .* p.radius.^2 .* stiffness ./ (p.wheelInertia .* slipDen);
-        residual = newOmega - omega + dt .* (torque + p.radius .* f) ./ p.wheelInertia;
-        newOmega = max(0, newOmega - residual ./ slope);
+    if isempty(wheelTolerance)
+        [newOmega, Fx, Fy] = wheelNewton(omega,vxWheel,slipDen,torque,p.radius,p.wheelInertia,alpha,Fz,mu,p,dt);
+    else
+        radius = p.radius + zeros(size(omega));
+        inertia = p.wheelInertia + zeros(size(omega));
+        [newOmega, Fx, Fy, residual, refinements] = wheelStep( ...
+            omega,vxWheel,slipDen,torque,radius,inertia,alpha,Fz,mu,p,dt,wheelTolerance,0);
     end
-    k = (vxWheel - p.radius .* newOmega) ./ slipDen;
-    [Fx, Fy] = wheelForces(k, alpha, Fz, mu, p);
 end
 [FxBody, FyBody] = bodyForces(Fx, Fy, sinSteer, cosSteer);
 ax = sum(FxBody, 1)/p.mass;
@@ -79,7 +76,76 @@ if nargout > 1
     out = struct('vxWheel', vxWheel, 'lambda', lambda, 'alpha', alpha, 'Fz', Fz, ...
         'mu', mu, 'Fx', Fx, 'Fy', Fy, 'ax', ax, 'ay', ay, 'yawLong', yawLong, ...
         'yawLat', yawLat, 'guard', guard);
+    if dt > 0 && ~isempty(wheelTolerance)
+        out.wheelResidual = residual;
+        out.wheelRefinements = refinements;
+    end
 end
+end
+
+function [next, fx, fy] = wheelNewton(omega,vx,den,torque,radius,inertia,alpha,Fz,mu,p,dt)
+% Backward wheel step at frozen contact velocity and applied brake torque.
+next = omega;
+for i = 1:3
+    slip = (vx - radius .* next) ./ den;
+    h = 1e-4;
+    forces = wheelForces([slip, slip+h],[alpha, alpha],[Fz, Fz],[mu, mu],p);
+    n = size(slip,2);
+    fx = forces(:,1:n);
+    stiffness = max((fx - forces(:,n+1:end))/h,0);
+    slope = 1 + dt .* radius.^2 .* stiffness ./ (inertia .* den);
+    residual = next - omega + dt .* (torque + radius .* fx) ./ inertia;
+    next = max(0,next - residual ./ slope);
+end
+[fx, fy] = wheelForces((vx-radius.*next)./den,alpha,Fz,mu,p);
+end
+
+function [next, fx, fy, residual, refinements] = wheelStep(omega,vx,den,torque,radius,inertia,alpha,Fz,mu,p,dt,tolerance,depth)
+[next, fx, fy] = wheelNewton(omega,vx,den,torque,radius,inertia,alpha,Fz,mu,p,dt);
+residual = abs(projectedResidual(next,omega,torque,radius,inertia,fx,dt));
+refinements = zeros(size(omega));
+bad = residual > tolerance;
+if ~any(bad,'all')
+    return
+end
+
+v = vx(bad); d = den(bad); T = torque(bad); r = radius(bad); I = inertia(bad);
+a = alpha(bad); F = Fz(bad); m = mu(bad);
+if depth < 4
+    % Retry only the wheels that failed. The contact and actuator values
+    % stay frozen over the original body step, as in the backward update.
+    [mid, ~, ~, firstResidual, firstRefinements] = wheelStep( ...
+        omega(bad),v,d,T,r,I,a,F,m,p,dt/2,tolerance,depth+1);
+    [next(bad), fx(bad), fy(bad), lastResidual, lastRefinements] = wheelStep( ...
+        mid,v,d,T,r,I,a,F,m,p,dt/2,tolerance,depth+1);
+    residual(bad) = max(firstResidual,lastResidual);
+    refinements(bad) = 1 + firstRefinements + lastRefinements;
+else
+    % At the smallest step, bracket a nonnegative solution. At the upper
+    % bound the wheel can only have zero or propulsive longitudinal force.
+    start = omega(bad);
+    lo = zeros(size(start));
+    hi = max(start,max(v,0)./r);
+    for i = 1:40
+        mid = (lo+hi)/2;
+        midFx = wheelForces((v-r.*mid)./d,a,F,m,p);
+        midResidual = projectedResidual(mid,start,T,r,I,midFx,dt);
+        lo(midResidual<0) = mid(midResidual<0);
+        hi(midResidual>=0) = mid(midResidual>=0);
+    end
+    stopped = lo==0;
+    mid = (lo+hi)/2;
+    mid(stopped) = 0;
+    [fx(bad), fy(bad)] = wheelForces((v-r.*mid)./d,a,F,m,p);
+    next(bad) = mid;
+    residual(bad) = abs(projectedResidual(mid,start,T,r,I,fx(bad),dt));
+end
+end
+
+function value = projectedResidual(next,omega,torque,radius,inertia,fx,dt)
+value = next-omega + dt .* (torque+radius.*fx) ./ inertia;
+stopped = next==0;
+value(stopped) = min(value(stopped),0);
 end
 
 function [Fx, Fy] = wheelForces(lambda, alpha, Fz, mu, p)
