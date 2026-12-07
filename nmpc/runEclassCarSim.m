@@ -1,4 +1,4 @@
-function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, recordDiagnostics, predictionSubsteps, predictionVariant, handoverClearance_m, corridorReserve_m, corridorTrigger_m, experiment)
+function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, recordDiagnostics, predictionSubsteps, predictionVariant, handoverClearance_m, corridorReserve_m, corridorTrigger_m, experiment, studentModelFile, mlpExperiment)
 %RUNECLASSCARSIM Compare the five-input NMPC with baselines on CarSim 2024.1.
 % Call once per MATLAB process. The output contains the generated .sim/.par,
 % native solver results, controller requests, measured forces, and stop outcome.
@@ -16,6 +16,9 @@ function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, r
 % with feedback fallback, then ABS+DYC handover preview.
 % A case ID such as muL_020_muR_100_v_050 sets the two nominal road coefficients
 % in hundredths and the initial speed in km/h.
+% "MLP" loads studentModelFile for the pre-handover command requests.
+% "collect" and "guarded" add the clearance preview and NMPC fallback.
+% "collect" also queries the expert on the states reached before fallback.
 arguments
     caseId (1,1) string
     mode (1,1) string
@@ -30,12 +33,22 @@ arguments
     corridorTrigger_m (1,1) double = NaN
     experiment (1,1) string {mustBeMember(experiment, ...
         ["baseline","repair","repair_feedback","repair_feedback_handover"])} = "baseline"
+    studentModelFile (1,1) string = ""
+    mlpExperiment (1,1) string {mustBeMember(mlpExperiment,["plain","collect","guarded"])} = "plain"
 end
-assert(ismember(mode,["ABS","ABS+DYC","NMPC","NMPC 2WS"]),'Unknown controller mode.');
+assert(ismember(mode,["ABS","ABS+DYC","NMPC","NMPC 2WS","MLP"]),'Unknown controller mode.');
 useNmpc = ismember(mode,["NMPC","NMPC 2WS"]);
+useMlp = mode == "MLP";
+useHandover = useNmpc || useMlp;
+assistMlp = mlpExperiment~="plain";
+collectMlp = mlpExperiment=="collect";
+assert(useMlp==(strlength(studentModelFile)>0),'Provide a model file for MLP mode.');
+assert(~assistMlp || (useMlp && predictionVariant=="wheel_corridor_triggered" && ...
+    experiment=="repair_feedback_handover"),'MLP assistance requires the improved triggered corridor expert.');
 recordDiagnostics = recordDiagnostics && useNmpc;
 triggeredCorridor = predictionVariant=="wheel_corridor_triggered";
 usesCorridor = triggeredCorridor || predictionVariant=="wheel_corridor";
+recordTrigger = triggeredCorridor && useNmpc;
 [road,opt] = eclassSplitMuScenario();
 if mode == "NMPC 2WS"
     opt.rearSteering = false;
@@ -77,7 +90,15 @@ if ~isnan(handoverSpeed_kmh)
     opt.lowSpeedHandover = handoverSpeed_kmh/3.6;
     modeDirectory = modeDirectory + "_handover_" + string(handoverSpeed_kmh);
 end
-assert(~useNmpc || opt.initialSpeed>opt.lowSpeedHandover,'Braking must start above the NMPC handover speed.');
+assert(~useHandover || opt.initialSpeed>opt.lowSpeedHandover,'Braking must start above the handover speed.');
+if useMlp
+    data = load(studentModelFile,'model');
+    student = data.model;
+    assert(opt.sampleTime==student.sampleTime && opt.lowSpeedHandover==student.handoverSpeed && ...
+        opt.initialSpeed==student.initialSpeed && road.curvature==student.curvature && ...
+        isequal(student.actionScale,[p.rearMax;p.brakeMax]),'CarSim setup differs from the MLP training domain.');
+    modeDirectory = modeDirectory + "_" + student.id;
+end
 if ~isnan(predictionSubsteps)
     assert(useNmpc && isfinite(predictionSubsteps) && predictionSubsteps>0 && ...
         predictionSubsteps==fix(predictionSubsteps), 'Select a positive integer NMPC prediction substep count.');
@@ -86,7 +107,7 @@ if ~isnan(predictionSubsteps)
     modeDirectory = modeDirectory + "_pred" + string(predictionSubsteps);
 end
 if predictionVariant ~= "legacy"
-    assert(useNmpc,'Select an NMPC controller for a prediction variant.');
+    assert(useNmpc || assistMlp,'Select a controller with NMPC for a prediction variant.');
     opt.wheelResidualTolerance = 1e-3; % rad/s at each accepted wheel substep.
     opt.compareFeedbackBaseline = recordDiagnostics;
     modeDirectory = modeDirectory + "_" + predictionVariant;
@@ -130,6 +151,11 @@ if triggeredCorridor
     wheelOptions = rmfield(opt,{'corridorReserve','corridorSlackWeight','corridorTrigger'});
 else
     assert(isnan(corridorTrigger_m),'Select wheel_corridor_triggered to set a corridor trigger.');
+    wheelOptions = [];
+end
+if assistMlp
+    opt.mlpClearanceTrigger = 0.12;
+    modeDirectory = "MLP_" + student.id + "_" + mlpExperiment;
 end
 caseDir = fullfile(outputRoot,caseId,modeDirectory);
 frontGuess = deg2rad(1.42);
@@ -155,7 +181,17 @@ run = struct('mode',mode, 't',zeros(1,maxSamples), 'x',zeros(15,maxSamples), ...
     'requested',zeros(5,maxSamples), 'guard',false(4,maxSamples));
 run.HandoverTime_s = NaN;
 solverLog = zeros(4,ceil(opt.maxTime/opt.sampleTime));
-if triggeredCorridor
+if useMlp
+    inferenceLog = zeros(2,size(solverLog,2));
+    inferenceCount = 0;
+end
+if assistMlp
+    supervisorLog = nan(9,size(solverLog,2));
+    supervisorCount = 0;
+    teacherCorridorActive = false;
+    run.MlpFallbackTime_s = NaN;
+end
+if recordTrigger
     run.CorridorActivationTime_s = NaN;
     corridorLog = nan(3,size(solverLog,2));
 end
@@ -179,34 +215,51 @@ for i = 1:maxSamples
     if any(aboveAbs), peakSlip = max(peakSlip,max(obs.lambda(aboveAbs))); end
     if i == maxSamples || speed <= opt.stopSpeed, break; end
 
-    if useNmpc && speed <= opt.lowSpeedHandover && isnan(run.HandoverTime_s)
+    if useHandover && speed <= opt.lowSpeedHandover && isnan(run.HandoverTime_s)
         run.HandoverTime_s = run.t(i);
     end
-    nmpcActive = useNmpc && isnan(run.HandoverTime_s);
-    if nmpcActive && mod(i-1,opt.plantSubsteps)==0
-        baseline = eclassBrakeBaseline(state,front,road,p,true,obs);
-        clock = tic;
-        proposalClearance = NaN;
-        if triggeredCorridor && isnan(run.CorridorActivationTime_s)
-            [requested,proposedWarm,status,detail] = ...
-                eclassNmpcMove(state,frontPreview,road,p,wheelOptions,warm,baseline);
-            proposalClearance = detail.prediction.minimumClearance(1);
-            if isfinite(proposalClearance) && proposalClearance>opt.corridorTrigger
-                warm = proposedWarm;
-            else
-                run.CorridorActivationTime_s = run.t(i);
-                % Use the plan evaluated at this state to seed the constrained
-                % re-solve before a command is sent to the plant.
-                warm = detail.sequence(:);
+    predictiveActive = useHandover && isnan(run.HandoverTime_s);
+    controlTick = mod(i-1,opt.plantSubsteps)==0;
+    if predictiveActive && controlTick && useMlp
+        preview = NaN;
+        if ~assistMlp || isnan(run.MlpFallbackTime_s)
+            clock = tic;
+            requested = eclassMlpPredict(student,eclassMlpFeatures(state,front,road));
+            inferenceCount = inferenceCount+1;
+            inferenceLog(:,inferenceCount) = [i;toc(clock)];
+            if assistMlp
+                preview = eclassMlpPreviewClearance(student,state,front,requested,road,p,opt);
+                if ~isfinite(preview) || preview<=opt.mlpClearanceTrigger
+                    run.MlpFallbackTime_s = run.t(i);
+                end
             end
         end
-        corridorActive = triggeredCorridor && isfinite(run.CorridorActivationTime_s);
-        if ~triggeredCorridor || corridorActive
-            if recordDiagnostics
-                [requested,warm,status,detail] = eclassNmpcMove(state,frontPreview,road,p,opt,warm,baseline);
-            else
-                [requested,warm,status] = eclassNmpcMove(state,frontPreview,road,p,opt,warm,baseline);
+        if assistMlp
+            fallback = isfinite(run.MlpFallbackTime_s);
+            teacher = nan(5,1);
+            teacherClearance = NaN;
+            if collectMlp || fallback
+                baseline = eclassBrakeBaseline(state,front,road,p,true,obs);
+                [teacher,warm,~,detail,teacherCorridorActive] = eclassCarSimNmpcRequest( ...
+                    state,frontPreview,road,p,opt,wheelOptions,warm,baseline,teacherCorridorActive,collectMlp);
+                if collectMlp
+                    teacherClearance = detail.prediction.minimumClearance(1);
+                end
             end
+            if fallback
+                requested = teacher;
+            end
+            supervisorCount = supervisorCount+1;
+            supervisorLog(:,supervisorCount) = [i;preview;teacherClearance;double(fallback);teacher];
+        end
+    elseif predictiveActive && controlTick
+        baseline = eclassBrakeBaseline(state,front,road,p,true,obs);
+        clock = tic;
+        wasActive = triggeredCorridor && isfinite(run.CorridorActivationTime_s);
+        [requested,warm,status,detail,corridorActive,proposalClearance] = eclassCarSimNmpcRequest( ...
+            state,frontPreview,road,p,opt,wheelOptions,warm,baseline,wasActive,recordDiagnostics);
+        if corridorActive && ~wasActive
+            run.CorridorActivationTime_s = run.t(i);
         end
         j = j+1;
         solverLog(:,j) = [toc(clock);status.exitFlag;status.iterations;status.accepted];
@@ -225,7 +278,7 @@ for i = 1:maxSamples
             end
             diagnosticLog{j} = detail;
         end
-    elseif ~nmpcActive
+    elseif ~predictiveActive
         requested = eclassBrakeBaseline(state,front,road,p,mode~="ABS",obs);
     end
     run.requested(:,i) = requested;
@@ -260,7 +313,17 @@ for k = 1:numel(fields)
     run.(name) = run.(name)(:,1:i);
 end
 run.solver = array2table(solverLog(:,1:j).','VariableNames',{'Solve_s','ExitFlag','Iterations','Accepted'});
-if triggeredCorridor
+if useMlp
+    run.inference = array2table(inferenceLog(:,1:inferenceCount).','VariableNames',{'Sample','Inference_s'});
+    result.studentModelId = student.id;
+    result.mlpExperiment = mlpExperiment;
+end
+if assistMlp
+    s = supervisorLog(:,1:supervisorCount).';
+    run.mlpSupervisor = table(s(:,1),s(:,2),s(:,3),logical(s(:,4)),s(:,5:9), ...
+        'VariableNames',{'Sample','PreviewClearance_m','TeacherClearance_m','TeacherActuated','TeacherCommand'});
+end
+if recordTrigger
     run.corridorTrigger = table(corridorLog(1,1:j).',corridorLog(2,1:j).',logical(corridorLog(3,1:j).'), ...
         'VariableNames',{'Sample','ProposalClearance_m','Active'});
 end

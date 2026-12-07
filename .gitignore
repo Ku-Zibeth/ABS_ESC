@@ -7,3 +7,17 @@
 !/nmpc/results/carsim_mu_grid_v50_followup/
 /nmpc/results/carsim_mu_grid_v50_followup/*
 !/nmpc/results/carsim_mu_grid_v50_followup/eclassCorridorExperiments.csv
+!/nmpc/results/carsim_mu_grid_v50_expert/
+/nmpc/results/carsim_mu_grid_v50_expert/*
+!/nmpc/results/carsim_mu_grid_v50_expert/eclassMuGridSummary.csv
+!/nmpc/results/carsim_mu_grid_v50_expert/eclassMuGridMaps.png
+!/nmpc/results/carsim_mlp_v50/
+/nmpc/results/carsim_mlp_v50/*
+!/nmpc/results/carsim_mlp_v50/eclassMlpOfflineMetrics.csv
+!/nmpc/results/carsim_mlp_v50/eclassMlpClosedLoop.csv
+!/nmpc/results/carsim_mlp_v50/eclassMlpClosedLoop.png
+!/nmpc/results/carsim_mlp_v50_dagger/
+/nmpc/results/carsim_mlp_v50_dagger/*
+!/nmpc/results/carsim_mlp_v50_dagger/eclassMlpOfflineMetrics.csv
+!/nmpc/results/carsim_mlp_v50_dagger/eclassMlpDaggerClosedLoop.csv
+!/nmpc/results/carsim_mlp_v50_dagger/eclassMlpDaggerClearance.png

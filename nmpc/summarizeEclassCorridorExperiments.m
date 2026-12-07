@@ -64,18 +64,7 @@ if any(active)
         feedback = nnz(steps.SelectedPlan=="feedback");
     end
 end
-rectClearance = metrics.MinBodyClearance_m;
-if R.road.curvature ~= 0
-    % Exact inner and outer radii of the same rectangular body envelope.
-    radius = 1/abs(R.road.curvature);
-    centerDistance = radius-sign(R.road.curvature)*U.x(9,:);
-    along = abs(centerDistance.*sin(U.x(10,:)));
-    across = abs(centerDistance.*cos(U.x(10,:)));
-    halfWidth = p.bodyWidth/2;
-    outerRadius = hypot(along+p.bodyHalfLength,across+halfWidth);
-    innerRadius = hypot(max(along-p.bodyHalfLength,0),max(across-halfWidth,0));
-    rectClearance = R.road.halfWidth-max([outerRadius-radius,radius-innerRadius]);
-end
+rectClearance = min(eclassRectClearance(U.x,R.road,p));
 row = table(R.summary.Case,R.road.muLeft,R.road.muRight,experiment,outcome, ...
     metrics.StopDistance_m,metrics.DistanceAtExit_m,R.summary.TimeAtExit_s,R.summary.RawDistance_m, ...
     metrics.MinBodyClearance_m,rectClearance,metrics.PeakSlip,metrics.TimeSlipAbove040_s, ...

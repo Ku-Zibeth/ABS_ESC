@@ -1,10 +1,16 @@
-function [summary, maps] = summarizeEclassMuGrid(outputRoot, finalize)
+function [summary, maps] = summarizeEclassMuGrid(outputRoot, finalize, experiment)
 %SUMMARIZEECLASSMUGRID Aggregate the 50 km/h CarSim friction experiment.
 arguments
     outputRoot (1,1) string = fullfile(fileparts(mfilename('fullpath')), 'results', 'carsim_mu_grid_v50')
     finalize (1,1) logical = false
+    experiment (1,1) string {mustBeMember(experiment,["baseline","repair_feedback_handover"])} = "baseline"
 end
 
+modeDirectory = "NMPC_wheel_corridor_triggered";
+expert = experiment=="repair_feedback_handover";
+if expert
+    modeDirectory = modeDirectory+"_"+experiment;
+end
 levels = (2:10)/10;
 [left,right] = ndgrid(levels);
 ids = compose("muL_%03d_muR_%03d_v_050",round(100*left(:)),round(100*right(:)));
@@ -17,7 +23,7 @@ metrics = {'InitialSpeed_kmh','InitialYaw_degps','FrontCommand_deg','StopDistanc
     'PeakSlip_FL','PeakSlip_FR','PeakSlip_RL','PeakSlip_RR', ...
     'TimeAbove035_FL_s','TimeAbove035_FR_s','TimeAbove035_RL_s','TimeAbove035_RR_s', ...
     'CorridorActivated','ActivationTime_s','ActivationSpeed_kmh','ActiveSolves', ...
-    'MaxSelectedSlack_m','RejectedSolves'};
+    'MaxSelectedSlack_m','RejectedSolves','DecisionSamples','HandoverTime_s'};
 summary = [summary,array2table(nan(n,numel(metrics)),'VariableNames',metrics)];
 summary.PeakSlipWheel = strings(n,1);
 progressFile = fullfile(outputRoot,'gridProgress.json');
@@ -27,7 +33,7 @@ if isfile(progressFile)
 end
 p = eclass7DoFParameters();
 for k = 1:n
-    file = fullfile(outputRoot,ids(k),'NMPC_wheel_corridor_triggered','eclassCarSimResult.mat');
+    file = fullfile(outputRoot,ids(k),modeDirectory,'eclassCarSimResult.mat');
     if ~isfile(file)
         if isfield(progress.failed,ids(k))
             summary.Status(k) = string(progress.failed.(ids(k)));
@@ -41,6 +47,13 @@ for k = 1:n
         R.options.lowSpeedHandover*3.6==12 && R.options.corridorTrigger==0.08 && ...
         R.options.corridorReserve==0.05 && R.options.predictionSubsteps==3, ...
         'Unexpected settings in grid case %s.',ids(k));
+    assert(isfield(R.options,'repairCorridorSlack')==expert && ...
+        isfield(R.options,'selectByClearance')==expert && isfield(R.options,'handoverClearance')==expert, ...
+        'Unexpected controller in grid case %s.',ids(k));
+    if expert
+        assert(R.options.repairCorridorSlack && R.options.selectByClearance && ...
+            R.options.handoverClearance==0.10,'Unexpected expert settings in grid case %s.',ids(k));
+    end
     [values,status,peakWheel] = summarizeCase(R,p);
     summary.Status(k) = status;
     summary{k,metrics} = values;
@@ -116,7 +129,8 @@ values = [R.summary.InitialSpeed_kmh,R.summary.InitialYaw_degps,R.summary.FrontC
     row.StopDistance_m,row.DistanceAtExit_m,outcome.timeAtExit,row.MinBodyClearance_m, ...
     rad2deg(max(abs(U.x(3,:)-R.road.curvature*U.x(1,:)))),row.PeakSlip,row.PeakSlipSpeed_kmh, ...
     duration35,duration40,peakSlip,durationByWheel,double(any(trigger.Active)), ...
-    U.CorridorActivationTime_s,activationSpeed,nnz(trigger.Active),maxSlack,nnz(~U.solver.Accepted)];
+    U.CorridorActivationTime_s,activationSpeed,nnz(trigger.Active),maxSlack,nnz(~U.solver.Accepted), ...
+    numel(U.diagnostics),U.HandoverTime_s];
 end
 
 function renderMaps(maps,outputRoot,completed,total)

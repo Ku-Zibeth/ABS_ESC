@@ -1,12 +1,20 @@
 [CmdletBinding()]
 param(
-    [string] $OutputRoot = (Join-Path $PSScriptRoot 'results/carsim_mu_grid_v50'),
-    [ValidateRange(1, 2)] [int] $MaxWorkers = 2
+    [string] $OutputRoot,
+    [ValidateRange(1, 2)] [int] $MaxWorkers = 2,
+    [ValidateSet('baseline', 'repair_feedback_handover')] [string] $Experiment = 'baseline'
 )
 
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $matlab = (Get-Command matlab.exe -ErrorAction Stop).Source
+$modeDirectory = 'NMPC_wheel_corridor_triggered'
+$defaultRoot = 'results/carsim_mu_grid_v50'
+if ($Experiment -ne 'baseline') {
+    $modeDirectory += "_$Experiment"
+    $defaultRoot += '_expert'
+}
+if (-not $OutputRoot) { $OutputRoot = Join-Path $PSScriptRoot $defaultRoot }
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 $logRoot = Join-Path $OutputRoot 'logs'
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
@@ -24,13 +32,14 @@ $workers = [Collections.Generic.List[object]]::new()
 $matlabRoot = $OutputRoot.Replace("'", "''")
 
 function Get-CaseResultPath([string] $CaseId) {
-    Join-Path $OutputRoot "$CaseId/NMPC_wheel_corridor_triggered/eclassCarSimResult.mat"
+    Join-Path $OutputRoot "$CaseId/$modeDirectory/eclassCarSimResult.mat"
 }
 
 function Write-GridProgress([string] $Phase) {
     $finished = @($allCases | Where-Object { Test-Path -LiteralPath (Get-CaseResultPath $_) -PathType Leaf })
     $state = [ordered]@{
         phase = $Phase
+        experiment = $Experiment
         updated = [DateTimeOffset]::Now.ToString('o')
         total = $allCases.Count
         completed = $finished.Count
@@ -45,7 +54,7 @@ function Write-GridProgress([string] $Phase) {
 function Start-Case([string] $CaseId, [int] $Attempt) {
     $stdout = Join-Path $logRoot "$CaseId.attempt$Attempt.stdout.log"
     $stderr = Join-Path $logRoot "$CaseId.attempt$Attempt.stderr.log"
-    $command = "addpath(fullfile(pwd,'nmpc')); runEclassCarSim('$CaseId','NMPC','$matlabRoot',NaN,true,NaN,'wheel_corridor_triggered');"
+    $command = "addpath(fullfile(pwd,'nmpc')); runEclassCarSim('$CaseId','NMPC','$matlabRoot',NaN,true,NaN,'wheel_corridor_triggered',NaN,NaN,NaN,'$Experiment');"
     $process = Start-Process -FilePath $matlab -ArgumentList @('-wait', '-batch', ('"{0}"' -f $command)) `
         -WorkingDirectory $project -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
         -WindowStyle Hidden -PassThru
@@ -88,7 +97,7 @@ function Invoke-CaseQueue([string[]] $CaseIds, [string] $Phase) {
 }
 
 function Invoke-GridSummary([string] $Finalize, [string] $Label) {
-    $command = "addpath(fullfile(pwd,'nmpc')); summarizeEclassMuGrid('$matlabRoot',$Finalize);"
+    $command = "addpath(fullfile(pwd,'nmpc')); summarizeEclassMuGrid('$matlabRoot',$Finalize,'$Experiment');"
     $process = Start-Process -FilePath $matlab -ArgumentList @('-wait', '-batch', ('"{0}"' -f $command)) `
         -WorkingDirectory $project -RedirectStandardOutput (Join-Path $logRoot "$Label.stdout.log") `
         -RedirectStandardError (Join-Path $logRoot "$Label.stderr.log") -WindowStyle Hidden -PassThru -Wait
