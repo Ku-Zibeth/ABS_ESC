@@ -1,5 +1,6 @@
 # CarSim and MATLAB simulation outputs, with selected experiment summaries.
 /nmpc/results/*
+!/nmpc/results/README.md
 !/nmpc/results/carsim_mu_grid_v50/
 /nmpc/results/carsim_mu_grid_v50/*
 !/nmpc/results/carsim_mu_grid_v50/eclassMuGridSummary.csv
