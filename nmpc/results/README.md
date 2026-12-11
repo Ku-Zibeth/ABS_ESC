@@ -14,6 +14,7 @@
 | 60 / 70 km/h 下专家策略在哪些工况能完成 | [高速试跑汇总](carsim_nmpc_speed_pilot/eclassSpeedPilotSummary.csv) · [70 km/h 失效工况复验](carsim_nmpc_speed_pilot/eclassSpeedPilotAblation.csv) |
 | 60 / 70 km/h 的全程 NMPC 网格 | [60 km/h 入弯筛查](carsim_mu_grid_v60_v70_full_speed/eclassEntryFeasibility_060.csv) · [70 km/h 入弯筛查](carsim_mu_grid_v60_v70_full_speed/eclassEntryFeasibility_070.csv) · [60 km/h 汇总](carsim_mu_grid_v60_v70_full_speed/v060/eclassMuGridSummary.csv) · [70 km/h 汇总](carsim_mu_grid_v60_v70_full_speed/v070/eclassMuGridSummary.csv) |
 | 60 / 70 km/h 的自适应制动横摆限幅网格 | [60 km/h 汇总](carsim_mu_grid_v60_v70_yaw_adaptive/v060/eclassMuGridSummary.csv) · [70 km/h 汇总](carsim_mu_grid_v60_v70_yaw_adaptive/v070/eclassMuGridSummary.csv) · [通过率对比](carsim_mu_grid_v60_v70_yaw_adaptive/eclassAdaptiveMuGridPassRates.csv) · [逐工况配对](carsim_mu_grid_v60_v70_yaw_adaptive/eclassAdaptiveMuGridComparison.csv) |
+| 50 km/h 的自适应制动横摆限幅网格 | [81 工况汇总](carsim_mu_grid_v50_yaw_adaptive/eclassMuGridSummary.csv) · [网格图](carsim_mu_grid_v50_yaw_adaptive/eclassMuGridMaps.png) · [通过率对比](carsim_mu_grid_v50_yaw_adaptive/eclassAdaptiveMuGridPassRates.csv) · [逐工况配对](carsim_mu_grid_v50_yaw_adaptive/eclassAdaptiveMuGridComparison.csv) |
 | 全程 NMPC 与 12 km/h 交接的差别 | [全程 NMPC 试跑汇总](carsim_nmpc_full_speed_pilot/eclassFullSpeedPilotSummary.csv) · [早期尾段状态回放](carsim_nmpc_full_speed_pilot/eclassLegacyLowSpeedReplay.csv) |
 | 全程 NMPC 的滑移、停车距离与车身净余量如何取舍 | [走廊预留及滑移保护消融](carsim_nmpc_full_speed_low_speed/eclassFullSpeedLowSpeedSummary.csv) · [按附着调阈值的对照](carsim_nmpc_full_speed_low_speed/eclassGripScaledGuardComparison.csv) · [50 ms 同状态滑移回放](carsim_nmpc_full_speed_low_speed/eclassFullSpeedWheelStepReplay.csv) |
 | 只降低全程 NMPC 的滑移软惩罚有什么影响 | [配对消融](carsim_nmpc_full_speed_slip_cost/eclassSlipCostPaired.csv) · [分车轮、分速度段滑移](carsim_nmpc_full_speed_slip_cost/eclassSlipCostWheels.csv) · [相邻附着组合验证](carsim_nmpc_full_speed_slip_cost_neighbors/eclassSlipCostPaired.csv) |
@@ -78,6 +79,8 @@
 有效停车从 3/4 增至 4/4。`(0.90, 0.20)` 在 60 / 70 km/h 分别缩短 9.22 / 20.75 m，最小车身净余量从 0.033 / 0.117 m 增至 0.405 / 0.395 m。两组的距离改善主要发生在 12 km/h 以上，激活滑移峰值分别从 0.523 / 0.433 增至 0.578 / 0.541。`(0.60, 0.20)` 在 70 km/h 转为有效停车，停车距离 75.23 m，最小净余量 0.126 m。反向对开对照复现固定版轨迹。汇总核对了四组的权重 12、全程 NMPC 控制步和自适应执行扭矩。 [配对结果](carsim_nmpc_corridor_recovery/eclassBrakeYawAdaptivePaired.csv)
 
 自适应全网格复用这四条同配置轨迹，以原 60 / 70 km/h 全程 NMPC 网格为基线。`Run-EclassMuGrid.ps1 -Experiment full_speed -BrakeYawAdaptive -Speed_kmh 60` 运行全部 81 组，将车速改为 70 后使用原入弯筛查的 79 组。两批完成后调用 `summarizeEclassAdaptiveMuGrid` 汇总各速度的通过率，并用 `RegressedToExit` 标出基线有效停车、采用自适应限幅后越界的工况。
+
+将同一启动命令的车速设为 50 可复扫全部 81 组。结果存于 `carsim_mu_grid_v50_yaw_adaptive`，在 `summarizeEclassAdaptiveMuGrid` 中依次传入该结果目录、原 `carsim_mu_grid_v50_full_speed` 目录和车速 `50`，即可生成 50 km/h 的通过率和逐工况配对。有效停车从 78/81 增至 80/81，两个基线越界工况恢复有效停车，原先通过的工况全部继续通过。 [通过率对比](carsim_mu_grid_v50_yaw_adaptive/eclassAdaptiveMuGridPassRates.csv)
 
 自适应限幅使 60 km/h 的有效停车从 79/81 增至 80/81，70 km/h 从 70/79 增至 78/79。两个速度各有 1 个基线通过工况在加入自适应限幅后越界。 [通过率对比](carsim_mu_grid_v60_v70_yaw_adaptive/eclassAdaptiveMuGridPassRates.csv)
 

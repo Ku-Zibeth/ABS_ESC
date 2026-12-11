@@ -22,7 +22,7 @@ elseif expert
     modeDirectory = modeDirectory+"_"+experiment;
 end
 if brakeYawAdaptive
-    assert(fullSpeed && speed_kmh~=50,'Adaptive brake yaw requires the high-speed full-speed grid.');
+    assert(fullSpeed,'Adaptive brake yaw requires the full-speed grid.');
     modeDirectory = modeDirectory+"_slipw12_yawadaptive";
 end
 levels = (2:10)/10;
@@ -110,7 +110,8 @@ for k = 1:n
     assert(isfield(R.options,'brakeYawRelaxation')==brakeYawAdaptive, ...
         'Unexpected adaptive brake yaw settings in %s.',ids(k));
     if brakeYawAdaptive
-        assert(R.options.brakeYawBalance==(sign(R.road.curvature)*(R.road.muLeft-R.road.muRight)>0), ...
+        assert(R.options.weights.slip==12 && ...
+            R.options.brakeYawBalance==(sign(R.road.curvature)*(R.road.muLeft-R.road.muRight)>0), ...
             'Unexpected adaptive brake yaw activation in %s.',ids(k));
     end
     [values,status,peakWheel] = summarizeCase(R,p,fullSpeed);

@@ -16,6 +16,11 @@
 /nmpc/results/carsim_mu_grid_v50_full_speed/*
 !/nmpc/results/carsim_mu_grid_v50_full_speed/eclassMuGridSummary.csv
 !/nmpc/results/carsim_mu_grid_v50_full_speed/eclassMuGridMaps.png
+!/nmpc/results/carsim_mu_grid_v50_yaw_adaptive/
+/nmpc/results/carsim_mu_grid_v50_yaw_adaptive/*
+!/nmpc/results/carsim_mu_grid_v50_yaw_adaptive/eclassAdaptiveMuGrid*.csv
+!/nmpc/results/carsim_mu_grid_v50_yaw_adaptive/eclassMuGridSummary.csv
+!/nmpc/results/carsim_mu_grid_v50_yaw_adaptive/eclassMuGridMaps.png
 !/nmpc/results/carsim_mu_grid_v60_v70_full_speed/
 /nmpc/results/carsim_mu_grid_v60_v70_full_speed/*
 !/nmpc/results/carsim_mu_grid_v60_v70_full_speed/eclassEntryFeasibility_*.csv

@@ -1,0 +1,2 @@
+NominalSpeed_kmh,Eligible,BaselinePassed,AdaptivePassed,BaselinePass_pct,AdaptivePass_pct,BaselineExitsRecovered,RegressedToExit,AdaptiveScored,AdaptiveUnscored
+50,81,78,80,96.2962962962963,98.7654320987654,2,0,81,0

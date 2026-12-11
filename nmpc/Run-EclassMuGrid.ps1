@@ -14,9 +14,12 @@ $matlab = (Get-Command matlab.exe -ErrorAction Stop).Source
 $fullSpeed = $Experiment -eq 'full_speed'
 $highSpeed = $Speed_kmh -ne 50
 if ($highSpeed -and -not $fullSpeed) { throw 'Use the full_speed experiment for the high-speed comparison.' }
-if ($BrakeYawAdaptive -and -not ($fullSpeed -and $highSpeed)) {
-    throw 'The adaptive brake yaw grid uses the high-speed full_speed experiment.'
+if ($BrakeYawAdaptive -and -not $fullSpeed) {
+    throw 'The adaptive brake yaw grid requires the full_speed experiment.'
 }
+$staggerStartup = $highSpeed -or $BrakeYawAdaptive
+$reserveMiB = 1536
+$workerMiB = 1700
 $modeDirectory = 'NMPC_wheel_corridor_triggered'
 $defaultRoot = 'results/carsim_mu_grid_v50'
 if ($fullSpeed) {
@@ -25,11 +28,15 @@ if ($fullSpeed) {
     if ($highSpeed) { $defaultRoot = 'results/carsim_mu_grid_v60_v70_full_speed/v{0:000}' -f $Speed_kmh }
     if ($BrakeYawAdaptive) {
         $modeDirectory += '_slipw12_yawadaptive'
-        $defaultRoot = 'results/carsim_mu_grid_v60_v70_yaw_adaptive/v{0:000}' -f $Speed_kmh
+        $defaultRoot = if ($highSpeed) {
+            'results/carsim_mu_grid_v60_v70_yaw_adaptive/v{0:000}' -f $Speed_kmh
+        } else {
+            'results/carsim_mu_grid_v50_yaw_adaptive'
+        }
     }
     if (-not $PSBoundParameters.ContainsKey('MaxWorkers')) {
         $freeMiB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB
-        $memoryWorkers = [Math]::Floor(($freeMiB - 1536) / 1700)
+        $memoryWorkers = [Math]::Floor(($freeMiB - $reserveMiB) / $workerMiB)
         $MaxWorkers = [Math]::Max(1, [Math]::Min(4, [Math]::Min($memoryWorkers, [Environment]::ProcessorCount)))
     }
 } elseif ($Experiment -ne 'baseline') {
@@ -141,7 +148,7 @@ function Invoke-CaseQueue([string[]] $CaseIds, [string] $Phase) {
     Write-GridProgress $Phase
     while ($queue.Count -gt 0 -or $workers.Count -gt 0) {
         foreach ($job in @($workers.ToArray())) {
-            if ($highSpeed -and -not $job.Process.HasExited -and -not (Test-CaseInitialized $job) -and
+            if ($staggerStartup -and -not $job.Process.HasExited -and -not (Test-CaseInitialized $job) -and
                 ((Get-Date) - $job.Process.StartTime).TotalSeconds -gt 120) {
                 Get-CimInstance Win32_Process -Filter "ParentProcessId=$($job.Process.Id) AND Name='MATLAB.exe'" |
                     ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
@@ -165,7 +172,11 @@ function Invoke-CaseQueue([string[]] $CaseIds, [string] $Phase) {
             }
         }
         while ($queue.Count -gt 0 -and $workers.Count -lt $MaxWorkers) {
-            if ($highSpeed -and @($workers | Where-Object { -not (Test-CaseInitialized $_) }).Count) { break }
+            if ($staggerStartup -and @($workers | Where-Object { -not (Test-CaseInitialized $_) }).Count) { break }
+            if ($BrakeYawAdaptive -and $MaxWorkers -gt 2 -and $workers.Count -gt 0) {
+                $freeMiB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB
+                if ($freeMiB -lt ($reserveMiB + $workerMiB)) { break }
+            }
             $workers.Add((Start-Case ($queue.Dequeue()) 1))
         }
         Write-GridProgress $Phase
