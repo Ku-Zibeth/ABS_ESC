@@ -1,0 +1,7 @@
+Case,CorridorTrigger_m,Reason
+muL_020_muR_020_v_050,0.08,Uniform low grip and sensitivity to late brake release
+muL_060_muR_020_v_050,0.08,Small clearance with right-side low grip
+muL_100_muR_020_v_050,0.08,Strong split with lower grip on the outside
+muL_020_muR_100_v_050,0.08,Strong split with lower grip on the inside
+muL_100_muR_100_v_050,0.08,Uniform high grip and previous low-speed slip overshoot
+muL_040_muR_020_v_050,0.10,Previous corridor exit recovered with earlier intervention

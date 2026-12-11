@@ -1,8 +1,22 @@
-function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, recordDiagnostics, predictionSubsteps, predictionVariant, handoverClearance_m, corridorReserve_m, corridorTrigger_m, experiment, studentModelFile, mlpExperiment)
+function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, recordDiagnostics, predictionSubsteps, predictionVariant, handoverClearance_m, corridorReserve_m, corridorTrigger_m, experiment, studentModelFile, mlpExperiment, fullSpeedDesign)
 %RUNECLASSCARSIM Compare the five-input NMPC with baselines on CarSim 2024.1.
 % Call once per MATLAB process. The output contains the generated .sim/.par,
 % native solver results, controller requests, measured forces, and stop outcome.
 % An explicit handover speed runs an NMPC ablation in a separate directory.
+% Use zero to retain NMPC through the simulation's stop-speed criterion.
+% LowSpeedPredictionSubsteps refines each solve that starts below its speed threshold.
+% LowSpeedGuardSlip blends the actuator's slip threshold from 12 to 6 km/h.
+% LowSpeedGuardStart_kmh changes where that blend begins.
+% ScaleGuardWithGrip scales that adjustment using the higher road coefficient.
+% CorridorReserveRiskCap_m blends the corridor reserve as body clearance drops.
+% ExactCorridorGeometry uses the circular-road envelope for prediction and scoring.
+% LowSpeedBrakeRiseScale limits torque recovery at low wheel ground speed.
+% SlipCostWeight varies the full-speed NMPC soft slip penalty independently.
+% DualStart adds a tire-force seed to each full-speed NMPC solve.
+% EntryCheckOnly returns the pre-brake state without running the brake controller.
+% CorridorRecovery enables early rectangular clearance and a recovery seed.
+% BrakeYawBalance limits inward brake torque imbalance when the inboard side has more grip.
+% BrakeYawAdaptive relaxes that limit when clearance and inward yaw error allow it.
 % "NMPC 2WS" fixes rear steering at zero. Set recordDiagnostics for P0 logs.
 % With diagnostics enabled, Solve_s includes re-evaluation of the saved plan.
 % An explicit predictionSubsteps value runs a separate discretization test.
@@ -18,7 +32,8 @@ function result = runEclassCarSim(caseId, mode, outputRoot, handoverSpeed_kmh, r
 % in hundredths and the initial speed in km/h.
 % "MLP" loads studentModelFile for the pre-handover command requests.
 % "collect" and "guarded" add the clearance preview and NMPC fallback.
-% "collect" also queries the expert on the states reached before fallback.
+% "collect" queries the expert throughout the predictive phase.
+% "collect_unassisted" queries without fallback and stops at a rectangular-body exit.
 arguments
     caseId (1,1) string
     mode (1,1) string
@@ -34,14 +49,32 @@ arguments
     experiment (1,1) string {mustBeMember(experiment, ...
         ["baseline","repair","repair_feedback","repair_feedback_handover"])} = "baseline"
     studentModelFile (1,1) string = ""
-    mlpExperiment (1,1) string {mustBeMember(mlpExperiment,["plain","collect","guarded"])} = "plain"
+    mlpExperiment (1,1) string {mustBeMember(mlpExperiment, ...
+        ["plain","collect","guarded","collect_unassisted"])} = "plain"
+    fullSpeedDesign.LowSpeedPredictionSubsteps (1,1) double {mustBeNonnegative,mustBeInteger} = 0
+    fullSpeedDesign.LowSpeedPredictionThreshold_kmh (1,1) double {mustBePositive,mustBeFinite} = 16
+    fullSpeedDesign.LowSpeedGuardSlip (1,1) double {mustBeNonnegative,mustBeFinite} = 0
+    fullSpeedDesign.LowSpeedGuardStart_kmh (1,1) double {mustBeFinite} = 12
+    fullSpeedDesign.ScaleGuardWithGrip (1,1) logical = false
+    fullSpeedDesign.CorridorReserveRiskCap_m (1,1) double = NaN
+    fullSpeedDesign.CorridorReserveRiskBand_m (1,2) double = [0.22,0.08]
+    fullSpeedDesign.ExactCorridorGeometry (1,1) logical = false
+    fullSpeedDesign.LowSpeedBrakeRiseScale (1,1) double {mustBePositive,mustBeLessThanOrEqual(fullSpeedDesign.LowSpeedBrakeRiseScale,1)} = 1
+    fullSpeedDesign.SlipCostWeight (1,1) double = NaN
+    fullSpeedDesign.DualStart (1,1) logical = false
+    fullSpeedDesign.EntryCheckOnly (1,1) logical = false
+    fullSpeedDesign.CorridorRecovery (1,1) logical = false
+    fullSpeedDesign.BrakeYawBalance (1,1) logical = false
+    fullSpeedDesign.BrakeYawAdaptive (1,1) logical = false
 end
 assert(ismember(mode,["ABS","ABS+DYC","NMPC","NMPC 2WS","MLP"]),'Unknown controller mode.');
 useNmpc = ismember(mode,["NMPC","NMPC 2WS"]);
 useMlp = mode == "MLP";
 useHandover = useNmpc || useMlp;
 assistMlp = mlpExperiment~="plain";
-collectMlp = mlpExperiment=="collect";
+unassistedCollection = mlpExperiment=="collect_unassisted";
+guardMlp = assistMlp && ~unassistedCollection;
+collectMlp = mlpExperiment=="collect" || unassistedCollection;
 assert(useMlp==(strlength(studentModelFile)>0),'Provide a model file for MLP mode.');
 assert(~assistMlp || (useMlp && predictionVariant=="wheel_corridor_triggered" && ...
     experiment=="repair_feedback_handover"),'MLP assistance requires the improved triggered corridor expert.');
@@ -85,10 +118,15 @@ p = eclass7DoFParameters();
 modeDirectory = replace(mode,["+"," "],"_");
 if ~isnan(handoverSpeed_kmh)
     assert(useNmpc && isfinite(handoverSpeed_kmh) && ...
-        handoverSpeed_kmh >= p.absMinSpeed*3.6-1e-8 && handoverSpeed_kmh < opt.initialSpeed*3.6, ...
-        'Select an NMPC handover speed between the ABS cutoff and the initial speed.');
+        (handoverSpeed_kmh==0 || (handoverSpeed_kmh >= p.absMinSpeed*3.6-1e-8 && ...
+        handoverSpeed_kmh < opt.initialSpeed*3.6)), ...
+        'Select zero for full-speed NMPC or a handover speed between the ABS cutoff and the initial speed.');
     opt.lowSpeedHandover = handoverSpeed_kmh/3.6;
-    modeDirectory = modeDirectory + "_handover_" + string(handoverSpeed_kmh);
+    if handoverSpeed_kmh==0
+        modeDirectory = modeDirectory + "_full_speed";
+    else
+        modeDirectory = modeDirectory + "_handover_" + string(handoverSpeed_kmh);
+    end
 end
 assert(~useHandover || opt.initialSpeed>opt.lowSpeedHandover,'Braking must start above the handover speed.');
 if useMlp
@@ -141,6 +179,46 @@ if ~isnan(corridorReserve_m)
     opt.corridorReserve = corridorReserve_m;
     modeDirectory = modeDirectory + "_reserve" + string(corridorReserve_m);
 end
+if ~isnan(fullSpeedDesign.CorridorReserveRiskCap_m)
+    cap = fullSpeedDesign.CorridorReserveRiskCap_m;
+    band = fullSpeedDesign.CorridorReserveRiskBand_m;
+    assert(handoverSpeed_kmh==0 && usesCorridor && isfinite(cap) && cap>opt.corridorReserve && ...
+        all(isfinite(band)) && band(1)>band(2) && band(2)>=0, ...
+        'Risk-based reserve requires full-speed corridor NMPC, a higher cap, and a decreasing clearance band.');
+    opt.corridorReserveRiskCap_m = cap;
+    opt.corridorReserveRiskBand_m = band;
+    modeDirectory = modeDirectory+"_riskcap"+string(cap)+"_c"+join(string(band),"_");
+end
+if fullSpeedDesign.LowSpeedPredictionSubsteps>0
+    assert(handoverSpeed_kmh==0 && fullSpeedDesign.LowSpeedPredictionSubsteps>=opt.predictionSubsteps && ...
+        fullSpeedDesign.LowSpeedPredictionThreshold_kmh<opt.initialSpeed*3.6, ...
+        'Low-speed prediction refinement requires full-speed NMPC and a higher prediction resolution.');
+    opt.lowSpeedPredictionSubsteps = fullSpeedDesign.LowSpeedPredictionSubsteps;
+    opt.lowSpeedPredictionThreshold_kmh = fullSpeedDesign.LowSpeedPredictionThreshold_kmh;
+    modeDirectory = modeDirectory + "_lowpred" + string(opt.lowSpeedPredictionSubsteps) + ...
+        "_v" + string(opt.lowSpeedPredictionThreshold_kmh);
+end
+start = fullSpeedDesign.LowSpeedGuardStart_kmh;
+assert(start==12 || (fullSpeedDesign.LowSpeedGuardSlip>0 && start>6), ...
+    'A custom guard transition requires a slip threshold and a start speed above 6 km/h.');
+if fullSpeedDesign.LowSpeedGuardSlip>0
+    assert(handoverSpeed_kmh==0 && fullSpeedDesign.LowSpeedGuardSlip<p.absGuardSlip, ...
+        'Low-speed guard calibration requires full-speed NMPC and a lower slip threshold.');
+    opt.lowSpeedGuardSlip = fullSpeedDesign.LowSpeedGuardSlip;
+    opt.scaleGuardWithGrip = fullSpeedDesign.ScaleGuardWithGrip;
+    opt.effectiveLowSpeedGuardSlip = eclassLowSpeedGuardCalibration( ...
+        road,p.absGuardSlip,opt.lowSpeedGuardSlip,opt.scaleGuardWithGrip);
+    if opt.effectiveLowSpeedGuardSlip<p.absGuardSlip
+        p.lowSpeedGuardSlip = opt.effectiveLowSpeedGuardSlip;
+    end
+    modeDirectory = modeDirectory + "_guard" + compose("%03d",round(1000*opt.lowSpeedGuardSlip));
+    if opt.scaleGuardWithGrip, modeDirectory = modeDirectory+"_grip"; end
+    if start~=12
+        opt.lowSpeedGuardStart_kmh = start;
+        p.lowSpeedGuardStart_kmh = start;
+        modeDirectory = modeDirectory+"_guardstart"+string(start);
+    end
+end
 if triggeredCorridor
     opt.corridorTrigger = 0.08;
     if ~isnan(corridorTrigger_m)
@@ -148,16 +226,67 @@ if triggeredCorridor
         opt.corridorTrigger = corridorTrigger_m;
         modeDirectory = modeDirectory + "_trigger" + string(corridorTrigger_m);
     end
-    wheelOptions = rmfield(opt,{'corridorReserve','corridorSlackWeight','corridorTrigger'});
 else
     assert(isnan(corridorTrigger_m),'Select wheel_corridor_triggered to set a corridor trigger.');
-    wheelOptions = [];
+end
+if fullSpeedDesign.ExactCorridorGeometry || fullSpeedDesign.CorridorRecovery
+    assert(handoverSpeed_kmh==0 && usesCorridor,'Exact corridor geometry requires a full-speed corridor experiment.');
+    opt.exactCorridorGeometry = true;
+    modeDirectory = modeDirectory+"_rect";
+end
+if fullSpeedDesign.LowSpeedBrakeRiseScale<1
+    assert(handoverSpeed_kmh==0,'Low-speed brake rise calibration requires full-speed NMPC.');
+    p.lowSpeedBrakeRiseScale = fullSpeedDesign.LowSpeedBrakeRiseScale;
+    opt.lowSpeedBrakeRiseScale = p.lowSpeedBrakeRiseScale;
+    modeDirectory = modeDirectory+"_rise"+string(p.lowSpeedBrakeRiseScale);
+end
+if ~isnan(fullSpeedDesign.SlipCostWeight)
+    weight = fullSpeedDesign.SlipCostWeight;
+    assert(handoverSpeed_kmh==0 && isfinite(weight) && weight>=0, ...
+        'A custom slip cost requires full-speed NMPC and a finite nonnegative weight.');
+    opt.weights.slip = weight;
+    modeDirectory = modeDirectory+"_slipw"+string(weight);
+end
+if fullSpeedDesign.DualStart
+    assert(handoverSpeed_kmh==0,'Dual start requires full-speed NMPC.');
+    opt.dualStart = true;
+    modeDirectory = modeDirectory+"_dualstart";
+end
+if fullSpeedDesign.CorridorRecovery
+    assert(handoverSpeed_kmh==0 && triggeredCorridor && isfield(opt,'selectByClearance'), ...
+        'Corridor recovery requires full-speed NMPC with triggered clearance selection.');
+    opt.corridorRecovery = struct('preview_s',1.0,'terminal_s',0.4);
+    modeDirectory = modeDirectory+"_recovery";
+end
+if fullSpeedDesign.BrakeYawBalance || fullSpeedDesign.BrakeYawAdaptive
+    assert(handoverSpeed_kmh==0,'Brake yaw balance requires full-speed NMPC.');
+    assert(~(fullSpeedDesign.BrakeYawBalance && fullSpeedDesign.BrakeYawAdaptive), ...
+        'Select either the fixed or adaptive brake yaw limit.');
+    turn = sign(road.curvature);
+    opt.brakeYawBalance = turn*(road.muLeft-road.muRight)>0;
+    if opt.brakeYawBalance, p.brakeYawBalanceSide = turn; end
+    if fullSpeedDesign.BrakeYawAdaptive
+        opt.brakeYawRelaxation = struct('maxInwardMoment_Nm',900, ...
+            'tightClearance_m',0.15,'openClearance_m',0.50, ...
+            'yawLookahead_s',0.35,'inwardHeadingLimit_rad',deg2rad(3));
+        if opt.brakeYawBalance, p.brakeYawRelaxation = opt.brakeYawRelaxation; end
+        modeDirectory = modeDirectory+"_yawadaptive";
+    else
+        modeDirectory = modeDirectory+"_yawbalance";
+    end
+end
+wheelOptions = [];
+if triggeredCorridor
+    wheelOptions = rmfield(opt,{'corridorReserve','corridorSlackWeight','corridorTrigger'});
 end
 if assistMlp
-    opt.mlpClearanceTrigger = 0.12;
     modeDirectory = "MLP_" + student.id + "_" + mlpExperiment;
 end
+if guardMlp
+    opt.mlpClearanceTrigger = 0.12;
+end
 caseDir = fullfile(outputRoot,caseId,modeDirectory);
+if fullSpeedDesign.EntryCheckOnly, caseDir = fullfile(outputRoot,caseId,'pre_brake'); end
 frontGuess = deg2rad(1.42);
 [vs,io] = prepareEclassCarSim(caseDir,'F:\CarSim',opt.initialSpeed,road,frontGuess);
 cleanup = onCleanup(@()vs.Close());
@@ -169,7 +298,16 @@ anchor = struct('x',data(5),'y',data(6), 'tangent',deg2rad(data(4))+atan2(data(2
                 'radius',1/road.curvature);
 startSpeed = hypot(data(1),data(2));
 targetYaw = rad2deg((startSpeed/3.6)*road.curvature);
-assert(abs(startSpeed-opt.initialSpeed*3.6)<0.65 && abs(data(3)-targetYaw)<0.65,'EclassCarSim:PreBrakeCondition', ...
+entryPassed = abs(startSpeed-opt.initialSpeed*3.6)<0.65 && abs(data(3)-targetYaw)<0.65;
+if fullSpeedDesign.EntryCheckOnly
+    normalLoad = data(23:26);
+    result = table(caseId,opt.initialSpeed*3.6,road.muLeft,road.muRight,startSpeed,data(3),targetYaw, ...
+        rad2deg(front),sum(io.fixedMu(:).*normalLoad)/sum(normalLoad),entryPassed, ...
+        'VariableNames',{'Case','NominalSpeed_kmh','MuLeft','MuRight','InitialSpeed_kmh', ...
+        'InitialYaw_degps','TargetYaw_degps','FrontCommand_deg','LoadWeightedMu','EntryPassed'});
+    return
+end
+assert(entryPassed,'EclassCarSim:PreBrakeCondition', ...
     'Pre-brake condition differs from nominal (speed %.3f km/h, yaw %.3f vs %.3f deg/s).',startSpeed,data(3),targetYaw);
 fprintf('%s %s: at brake onset %.2f km/h, yaw %.2f deg/s, front request %.3f deg.\n', ...
     caseId,mode,startSpeed,data(3),rad2deg(front));
@@ -194,6 +332,9 @@ end
 if recordTrigger
     run.CorridorActivationTime_s = NaN;
     corridorLog = nan(3,size(solverLog,2));
+    if fullSpeedDesign.CorridorRecovery
+        recoveryLog = nan(1,size(solverLog,2));
+    end
 end
 if recordDiagnostics
     diagnosticLog = cell(size(solverLog,2),1);
@@ -213,6 +354,7 @@ for i = 1:maxSamples
     speed = hypot(state(1),state(2));
     aboveAbs = obs.vxWheel > p.absMinSpeed;
     if any(aboveAbs), peakSlip = max(peakSlip,max(obs.lambda(aboveAbs))); end
+    if unassistedCollection && eclassRectClearance(state,road,p)<0, break; end
     if i == maxSamples || speed <= opt.stopSpeed, break; end
 
     if useHandover && speed <= opt.lowSpeedHandover && isnan(run.HandoverTime_s)
@@ -227,7 +369,7 @@ for i = 1:maxSamples
             requested = eclassMlpPredict(student,eclassMlpFeatures(state,front,road));
             inferenceCount = inferenceCount+1;
             inferenceLog(:,inferenceCount) = [i;toc(clock)];
-            if assistMlp
+            if guardMlp
                 preview = eclassMlpPreviewClearance(student,state,front,requested,road,p,opt);
                 if ~isfinite(preview) || preview<=opt.mlpClearanceTrigger
                     run.MlpFallbackTime_s = run.t(i);
@@ -256,8 +398,12 @@ for i = 1:maxSamples
         baseline = eclassBrakeBaseline(state,front,road,p,true,obs);
         clock = tic;
         wasActive = triggeredCorridor && isfinite(run.CorridorActivationTime_s);
-        [requested,warm,status,detail,corridorActive,proposalClearance] = eclassCarSimNmpcRequest( ...
-            state,frontPreview,road,p,opt,wheelOptions,warm,baseline,wasActive,recordDiagnostics);
+        previousState = [];
+        if fullSpeedDesign.CorridorRecovery && i>2*opt.plantSubsteps
+            previousState = run.x(:,i-2*opt.plantSubsteps);
+        end
+        [requested,warm,status,detail,corridorActive,proposalClearance,riskPreview] = eclassCarSimNmpcRequest( ...
+            state,frontPreview,road,p,opt,wheelOptions,warm,baseline,wasActive,recordDiagnostics,previousState);
         if corridorActive && ~wasActive
             run.CorridorActivationTime_s = run.t(i);
         end
@@ -265,6 +411,7 @@ for i = 1:maxSamples
         solverLog(:,j) = [toc(clock);status.exitFlag;status.iterations;status.accepted];
         if triggeredCorridor
             corridorLog(:,j) = [i;proposalClearance;corridorActive];
+            if fullSpeedDesign.CorridorRecovery, recoveryLog(j) = riskPreview; end
         end
         if recordDiagnostics
             detail.sample = i;
@@ -282,9 +429,9 @@ for i = 1:maxSamples
         requested = eclassBrakeBaseline(state,front,road,p,mode~="ABS",obs);
     end
     run.requested(:,i) = requested;
-    run.guard(:,i) = obs.lambda > p.absGuardSlip & aboveAbs;
-    overSlipTime = overSlipTime + dt*any(run.guard(:,i));
-    applied = applyLimits(applied,requested,obs,run.guard(:,i),p,dt);
+    run.guard(:,i) = eclassBrakeGuardMask(obs.lambda,obs.vxWheel,p);
+    overSlipTime = overSlipTime + dt*any(obs.lambda > p.absGuardSlip & aboveAbs);
+    applied = applyLimits(applied,requested,obs,run.guard(:,i),p,dt,state,road);
     [~, lateral] = pathPosition(data(27:30),data(31:34),anchor);
     mu = road.muRight+(road.muLeft-road.muRight).*(1+tanh((lateral-road.seamOffset)/road.seamWidth))/2;
     nextTime = initialTime+i*dt;
@@ -326,6 +473,9 @@ end
 if recordTrigger
     run.corridorTrigger = table(corridorLog(1,1:j).',corridorLog(2,1:j).',logical(corridorLog(3,1:j).'), ...
         'VariableNames',{'Sample','ProposalClearance_m','Active'});
+    if fullSpeedDesign.CorridorRecovery
+        run.corridorTrigger.MeasuredPreviewClearance_m = recoveryLog(1:j).';
+    end
 end
 if recordDiagnostics
     run.diagnostics = vertcat(diagnosticLog{1:j});
@@ -399,11 +549,8 @@ s = anchor.radius*atan2(along,inner);
 ey = anchor.radius-hypot(along,inner);
 end
 
-function apply = applyLimits(last,request,obs,guard,p,dt)
+function apply = applyLimits(last,request,obs,guard,p,dt,state,road)
 rearDelta = min(max(request(1)-last(1),-p.rearRate*dt),p.rearRate*dt);
-goal = min(max(request(2:5),0),p.brakeMax);
-guardTorque = max(0,-0.7.*p.radius.*obs.Fx);
-goal(guard) = min(goal(guard),guardTorque(guard));
-torqueDelta = min(max(goal-last(2:5),-p.brakeRateDown*dt),p.brakeRateUp*dt);
-apply = [min(max(last(1)+rearDelta,-p.rearMax),p.rearMax);last(2:5)+torqueDelta];
+torque = eclassBrakeTorqueStep(last(2:5),request(2:5),obs.Fx,obs.vxWheel,guard,p,dt,state,road);
+apply = [min(max(last(1)+rearDelta,-p.rearMax),p.rearMax);torque];
 end

@@ -42,11 +42,8 @@ for i = 1:2
     Fz = loads(sum(FxBody, 1)/p.mass, sum(FyBody, 1)/p.mass, p);
 end
 [Fx, Fy] = wheelForces(lambda, alpha, Fz, mu, p);
-requested = min(max(command(2:5, :), 0), p.brakeMax);
-guard = lambda > p.absGuardSlip & vxWheel > p.absMinSpeed;
-guardTorque = max(0, -0.7 .* p.radius .* Fx);
-requested(guard) = min(requested(guard), guardTorque(guard));
-torque = moveToward(state(12:15, :), requested, p.brakeRateDown*dt, p.brakeRateUp*dt);
+guard = eclassBrakeGuardMask(lambda,vxWheel,p);
+torque = eclassBrakeTorqueStep(state(12:15,:),command(2:5,:),Fx,vxWheel,guard,p,dt,state,road);
 
 newOmega = omega;
 if dt > 0

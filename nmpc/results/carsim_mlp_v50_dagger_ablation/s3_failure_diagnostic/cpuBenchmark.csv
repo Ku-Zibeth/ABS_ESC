@@ -1,0 +1,7 @@
+"Task","Workers","MATLABThreadsPerWorker","JobsCompleted","JobsFailed","Elapsed_s","TimingScope","SampledMeanSystemCpu_pct","MinFreeMemory_GiB"
+"MlpClosedLoop","2","1","4","0","35.17","Batch wall time","34.6","5.41"
+"MlpClosedLoop","4","1","4","0","25.79","Batch wall time","61.7","2.81"
+"NmpcLabelCollection","2","1","4","0","162.37","Batch wall time","24.8","5.4"
+"NmpcLabelCollection","4","1","4","0","155.05","Batch wall time","32.3","2.93"
+"S3MlpTraining","1","1","1","0","22.8545923","Train function wall time",,
+"S3MlpTraining","1","4","1","0","21.8682417","Train function wall time",,

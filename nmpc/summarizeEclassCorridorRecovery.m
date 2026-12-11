@@ -1,0 +1,69 @@
+function pairs = summarizeEclassCorridorRecovery(outputRoot)
+%SUMMARIZEECLASSCORRIDORRECOVERY Pair the recovery pilot with the frozen grid.
+arguments
+    outputRoot (1,1) string = fullfile(fileparts(mfilename('fullpath')), ...
+        'results','carsim_nmpc_corridor_recovery')
+end
+plan = readtable(fullfile(outputRoot,'eclassCorridorRecoveryPlan.csv'), ...
+    'Delimiter',',','ReadVariableNames',true,'TextType','string');
+variant = "NMPC_full_speed_wheel_corridor_triggered_repair_feedback_handover_reserve0.075_guard340_grip_guardstart34";
+archive = fullfile(outputRoot,'..','carsim_mu_grid_v60_v70_full_speed');
+p = eclass7DoFParameters();
+rows = cell(height(plan),1);
+for k = 1:height(plan)
+    id = plan.Case(k);
+    speed = extractAfter(id,'_v_');
+    file = fullfile(outputRoot,id,variant+"_rect_recovery",'eclassCarSimResult.mat');
+    if ~isfile(file), continue; end
+    A = load(fullfile(archive,"v"+speed,id,variant,'eclassCarSimResult.mat'),'result');
+    B = load(file,'result');
+    R = A.result;
+    S = B.result;
+    E = {'solver','exactCorridorGeometry','corridorRecovery'};
+    assert(R.summary.Case==id && S.summary.Case==id && S.options.exactCorridorGeometry && ...
+        isequaln(rmfield(R.options,'solver'),rmfield(S.options,E)) && ...
+        isequal(R.road,S.road) && isequal(R.curveOrigin,S.curveOrigin) && ...
+        R.nativeStep==S.nativeStep && isequal(R.run.signals(:,1),S.run.signals(:,1)), ...
+        'The recorded baseline and candidate do not match in %s.',id);
+    a = eclassFullSpeedRunMetrics(R,"Grid",p);
+    b = eclassFullSpeedRunMetrics(S,"Recovery",p);
+    trigger = S.run.corridorTrigger;
+    first = find(trigger.Active,1);
+    measuredLead = false;
+    if ~isempty(first)
+        measuredLead = trigger.MeasuredPreviewClearance_m(first)<=S.options.corridorTrigger && ...
+            trigger.ProposalClearance_m(first)>S.options.corridorTrigger;
+    end
+    assert(all(diff(double(trigger.Active))>=0) && ...
+        all(trigger.MeasuredPreviewClearance_m(~trigger.Active & ...
+        isfinite(trigger.MeasuredPreviewClearance_m))>S.options.corridorTrigger), ...
+        'The recorded trigger did not use measured clearance in %s.',id);
+    active = S.run.diagnostics(trigger.Active);
+    terminal = [active.prediction];
+    if ~isempty(terminal)
+        assert(all(isfinite([terminal.terminalPreviewClearance])), ...
+            'The terminal preview was not evaluated in %s.',id);
+    end
+    seedMoves = nnz([active.seed]==5);
+    chosenSeed = 0;
+    if ~isempty(active)
+        corridor = [active.corridor];
+        chosenSeed = nnz([corridor.selectedPlan]=="recovery");
+    end
+    rows{k} = table(id,str2double(speed),a.Outcome,b.Outcome,a.StopDistance_m,b.StopDistance_m, ...
+        a.MinRectClearance_m,b.MinRectClearance_m,a.FirstExitSpeed_kmh,b.FirstExitSpeed_kmh, ...
+        R.run.CorridorActivationTime_s,S.run.CorridorActivationTime_s,measuredLead, ...
+        nnz(trigger.Active),seedMoves,chosenSeed,b.LastNmpcSpeed_kmh, ...
+        a.PeakActiveSlipOverall,b.PeakActiveSlipOverall, ...
+        'VariableNames',{'Case','NominalSpeed_kmh','BaselineOutcome','RecoveryOutcome', ...
+        'BaselineStop_m','RecoveryStop_m','BaselineClearance_m','RecoveryClearance_m', ...
+        'BaselineFirstExitSpeed_kmh','RecoveryFirstExitSpeed_kmh','BaselineTrigger_s','RecoveryTrigger_s', ...
+        'MeasuredPreviewTriggered','ActiveMoves','RecoverySeedStarts','RecoverySeedCommands', ...
+        'LastNmpcSpeed_kmh','BaselinePeakSlip','RecoveryPeakSlip'});
+end
+pairs = vertcat(rows{:});
+if isempty(pairs), return; end
+writetable(pairs,fullfile(outputRoot,'eclassCorridorRecoveryPaired.csv'));
+disp(pairs(:,{'Case','BaselineOutcome','RecoveryOutcome','RecoveryClearance_m', ...
+    'RecoveryTrigger_s','RecoverySeedStarts','RecoverySeedCommands'}));
+end

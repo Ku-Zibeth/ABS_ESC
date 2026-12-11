@@ -5,6 +5,11 @@ function [command, nextWarm, report, diagnostic] = eclassNmpcMove(state, frontPr
 % opt.corridorReserve adds a common nonnegative slack, scaled by opt.scales.ey,
 % to the body-clearance inequality at every prediction integration node.
 
+if isfield(opt,'lowSpeedPredictionSubsteps') && ...
+        3.6*hypot(state(1),state(2))<=opt.lowSpeedPredictionThreshold_kmh
+    opt.predictionSubsteps = opt.lowSpeedPredictionSubsteps;
+end
+
 active = 1:5;
 if isfield(opt, 'rearSteering') && ~opt.rearSteering
     active = 2:5;
@@ -27,85 +32,108 @@ wheelTolerance = [];
 if isfield(opt,'wheelResidualTolerance')
     wheelTolerance = opt.wheelResidualTolerance;
 end
-forecastHandover = isfield(opt,'handoverClearance');
+forecastHandover = isfield(opt,'handoverClearance') && opt.lowSpeedHandover>opt.stopSpeed;
+exactCorridor = isfield(opt,'exactCorridorGeometry') && opt.exactCorridorGeometry;
 constrainCorridor = isfield(opt,'corridorReserve');
 repairSlack = constrainCorridor && isfield(opt,'repairCorridorSlack') && opt.repairCorridorSlack;
 selectByClearance = constrainCorridor && isfield(opt,'selectByClearance') && opt.selectByClearance;
+dualStart = isfield(opt,'dualStart') && opt.dualStart;
+recovery = selectByClearance && exactCorridor && isfield(opt,'corridorRecovery');
+seeds = [warm,fallback];
+seedPlan = [1,2];
+if recovery
+    speed = max(state(1),p.slipSpeedFloor);
+    beta = atan2(state(2),speed);
+    lookahead = opt.corridorRecovery.preview_s;
+    course = atan2(-state(9),speed*lookahead);
+    yawCorrection = (course-beta-state(10))/lookahead;
+    yawReference = state(1)*road.curvature+min(max(yawCorrection,-opt.yawErrorLimit),opt.yawErrorLimit);
+    recoveryCommand = eclassBrakeBaseline(state,frontPreview(1),road,p,true,[],false,yawReference);
+    recoveryCommand(1) = rearReference(state(1),frontPreview(1));
+    recoverySeed = repmat(recoveryCommand(active)./scale,numel(first),1);
+    seeds(:,3) = min(max(recoverySeed,lower),upper);
+    seedPlan(3) = 5;
+end
 if constrainCorridor
-    [seedCost, seedClearance] = rollout([warm, fallback]);
+    [seedCost, seedClearance] = rollout(seeds);
     seedSlack = requiredSlack(seedClearance);
     seedCost = seedCost + opt.corridorSlackWeight .* seedSlack;
     modelCache = struct('q',[],'costGradient',[]);
 else
-    seedCost = rollout([warm, fallback]);
+    seedCost = rollout(seeds);
 end
-[bestCost, seed] = min(seedCost);
-start = warm;
-if seed == 2
-    start = fallback;
+startCost = seedCost;
+if recovery
+    startCost(seedSlack>min(seedSlack)+opt.solver.ConstraintTolerance) = Inf;
 end
+[bestCost, seed] = min(startCost);
+start = seeds(:,seed);
 best = start;
-planNames = ["warm","constant","feedback","sqp"];
-selected = seed;
-candidateRepair = 0;
-bestFallback = seed;
-
+planNames = ["warm","constant","feedback","sqp","recovery"];
+selected = seedPlan(seed);
+bestFallback = selected;
+selectedSlack = NaN;
 if constrainCorridor
     selectedSlack = seedSlack(seed);
-    solver = opt.solver;
-    solver.SpecifyConstraintGradient = true;
-    [z, cost, flag, info] = fmincon(@corridorObjective,[start;selectedSlack], ...
-        [],[],[],[],[lower;0],[upper;Inf],@corridorInequality,solver);
-    q = z(1:end-1);
-    solverSlack = z(end);
-    candidateFeasible = false;
-    solverViolation = NaN;
-    if all(isfinite(z)) && all(q>=lower-1e-7 & q<=upper+1e-7)
-        % Check the trajectory of the clipped command that can be applied.
-        evaluateCorridorModel(min(max(q,lower),upper),false);
-        minimumSlack = requiredSlack(modelCache.clearance);
-        solverViolation = minimumSlack-solverSlack;
-        tolerance = opt.solver.ConstraintTolerance;
-        candidateSlack = max(minimumSlack,solverSlack);
-        if repairSlack
-            candidateSlack = minimumSlack;
-            candidateRepair = max(0,solverViolation);
-        end
-        cost = modelCache.cost + opt.corridorSlackWeight*candidateSlack;
-        candidateFeasible = all(isfinite(modelCache.clearance)) && isfinite(cost) && ...
-            (repairSlack || solverViolation<=tolerance);
-    end
-else
-    [q, cost, flag, info] = fmincon(@objective, start, [], [], [], [], lower, upper, [], opt.solver);
-    candidateFeasible = true;
 end
-accepted = all(isfinite(q)) && isfinite(cost) && cost <= bestCost + 1e-8 && ...
-    all(q >= lower-1e-7 & q <= upper+1e-7) && candidateFeasible;
+primary = solve(start,selectedSlack);
 if selectByClearance
     [feedbackCost,feedbackClearance] = rollout(fallback,true,true);
     fallbackSlack = [seedSlack,requiredSlack(feedbackClearance)];
-    fallbackCost = [seedCost,feedbackCost + opt.corridorSlackWeight*fallbackSlack(3)];
+    fallbackCost = [seedCost,feedbackCost+opt.corridorSlackWeight*fallbackSlack(end)];
+    fallbackPlan = [seedPlan,3];
     % Prefer the least reserve shortfall. Compare costs within the physical
     % equivalent of the constraint tolerance, including when all plans fit.
     tolerance = opt.solver.ConstraintTolerance;
     eligible = fallbackSlack <= min(fallbackSlack)+tolerance;
     fallbackCost(~eligible) = Inf;
-    [bestCost,bestFallback] = min(fallbackCost);
+    [bestCost,index] = min(fallbackCost);
+    bestFallback = fallbackPlan(index);
     selected = bestFallback;
-    selectedSlack = fallbackSlack(selected);
+    selectedSlack = fallbackSlack(index);
     best = fallback;
-    if selected == 1
-        best = warm;
+    if index<=size(seeds,2), best = seeds(:,index); end
+end
+candidate = primary;
+accepted = preferred(primary,bestCost,selectedSlack,1e-8);
+secondTried = false;
+secondSelected = false;
+secondCost = NaN;
+if dualStart
+    % Seed with tire force at the reference slip and leave transient slip
+    % correction to the optimizer. Keep the same yaw-release allocation.
+    request = eclassBrakeBaseline(state,frontPreview(1),road,p,true,[],false);
+    request(1) = rearReference(state(1),frontPreview(1));
+    forceStart = repmat(request(active)./scale,numel(first),1);
+    forceStart = min(max(forceStart,lower),upper);
+    if norm(forceStart-start,Inf)>1e-12
+        secondTried = true;
+        slack = NaN;
+        if constrainCorridor
+            [~,seedClearance] = rollout(forceStart);
+            slack = requiredSlack(seedClearance);
+        end
+        alternative = solve(forceStart,slack);
+        secondCost = alternative.cost;
+        incumbentCost = bestCost;
+        incumbentSlack = selectedSlack;
+        if accepted
+            incumbentCost = primary.cost;
+            incumbentSlack = primary.slack;
+        end
+        if preferred(alternative,incumbentCost,incumbentSlack,-1e-8)
+            candidate = alternative;
+            accepted = true;
+            secondSelected = true;
+        end
     end
-    accepted = candidateFeasible && (candidateSlack < selectedSlack-tolerance || ...
-        (candidateSlack <= selectedSlack+tolerance && cost <= bestCost+1e-8));
 end
 if accepted
-    best = min(max(q, lower), upper);
-    bestCost = cost;
+    best = min(max(candidate.q, lower), upper);
+    bestCost = candidate.cost;
     selected = 4;
     if constrainCorridor
-        selectedSlack = candidateSlack;
+        selectedSlack = candidate.slack;
     end
 end
 sequence = reshape(best, nCommand, []);
@@ -113,7 +141,7 @@ command = zeros(5, 1);
 command(active) = sequence(:, 1) .* scale;
 shift = block(min(first+1, numel(block)));
 nextWarm = reshape(sequence(:, shift), [], 1);
-report = struct('exitFlag', flag, 'iterations', info.iterations, 'accepted', accepted, ...
+report = struct('exitFlag', candidate.exitFlag, 'iterations', candidate.iterations, 'accepted', accepted, ...
     'cost', bestCost, 'baselineCost', seedCost(2));
 if nargout > 3
     % Re-evaluate the applied plan and the constant ABS+DYC reference.
@@ -124,14 +152,22 @@ if nargout > 3
         parts(7,:) = parts(7,:)+penalty;
     end
     diagnostic = struct('cost', costs, 'parts', parts, 'prediction', prediction, ...
-        'warm', warm, 'seed', seed, 'warmCost', seedCost(1), 'sequence', sequence);
+        'warm', warm, 'seed', seedPlan(seed), 'warmCost', seedCost(1), 'sequence', sequence);
+    if dualStart
+        diagnostic.dualStart = struct('tried',secondTried,'selected',secondSelected, ...
+            'primaryCost',primary.cost,'primarySlack',primary.slack,'secondCost',secondCost);
+    end
+    if isfield(opt,'lowSpeedPredictionSubsteps')
+        diagnostic.predictionSubsteps = opt.predictionSubsteps;
+    end
     if constrainCorridor
         diagnostic.corridor = struct('clearance_m',clearance,'reserve_m',opt.corridorReserve, ...
             'selectedSlack_m',selectedSlack*opt.scales.ey,'fallbackSlack_m',seedSlack(2)*opt.scales.ey, ...
-            'solverSlack_m',solverSlack*opt.scales.ey,'solverViolation_m',solverViolation*opt.scales.ey, ...
+            'solverSlack_m',candidate.solverSlack*opt.scales.ey, ...
+            'solverViolation_m',candidate.solverViolation*opt.scales.ey, ...
             'slackCost',penalty);
         if repairSlack || selectByClearance
-            diagnostic.corridor.candidateRepair_m = candidateRepair*opt.scales.ey;
+            diagnostic.corridor.candidateRepair_m = candidate.repair*opt.scales.ey;
             diagnostic.corridor.selectedPlan = planNames(selected);
             diagnostic.corridor.bestFallbackPlan = planNames(bestFallback);
         end
@@ -148,6 +184,51 @@ if nargout > 3
             'prediction', feedbackPrediction);
     end
 end
+
+    function candidate = solve(initial, initialSlack)
+        candidate = struct('slack',NaN,'solverSlack',NaN,'solverViolation',NaN,'repair',0);
+        if constrainCorridor
+            solver = opt.solver;
+            solver.SpecifyConstraintGradient = true;
+            [z,cost,flag,info] = fmincon(@corridorObjective,[initial;initialSlack], ...
+                [],[],[],[],[lower;0],[upper;Inf],@corridorInequality,solver);
+            q = z(1:end-1);
+            candidate.solverSlack = z(end);
+            feasible = false;
+            if all(isfinite(z)) && all(q>=lower-1e-7 & q<=upper+1e-7)
+                % Recheck the clipped command that the plant can apply.
+                evaluateCorridorModel(min(max(q,lower),upper),false);
+                minimum = requiredSlack(modelCache.clearance);
+                candidate.solverViolation = minimum-candidate.solverSlack;
+                candidate.slack = max(minimum,candidate.solverSlack);
+                if repairSlack
+                    candidate.slack = minimum;
+                    candidate.repair = max(0,candidate.solverViolation);
+                end
+                cost = modelCache.cost+opt.corridorSlackWeight*candidate.slack;
+                feasible = all(isfinite(modelCache.clearance)) && ...
+                    (repairSlack || candidate.solverViolation<=opt.solver.ConstraintTolerance);
+            end
+        else
+            [q,cost,flag,info] = fmincon(@objective,initial,[],[],[],[],lower,upper,[],opt.solver);
+            feasible = true;
+        end
+        candidate.q = q;
+        candidate.cost = cost;
+        candidate.exitFlag = flag;
+        candidate.iterations = info.iterations;
+        candidate.feasible = feasible && isfinite(cost) && all(isfinite(q)) && ...
+            all(q>=lower-1e-7 & q<=upper+1e-7);
+    end
+
+    function use = preferred(trial, incumbentCost, incumbentSlack, costTolerance)
+        use = trial.feasible && trial.cost<=incumbentCost+costTolerance;
+        if selectByClearance
+            tolerance = opt.solver.ConstraintTolerance;
+            use = trial.feasible && (trial.slack<incumbentSlack-tolerance || ...
+                (trial.slack<=incumbentSlack+tolerance && trial.cost<=incumbentCost+costTolerance));
+        end
+    end
 
     function [value, gradient] = objective(q)
         if nargout < 2
@@ -217,7 +298,7 @@ end
         collectClearance = nargout > 1;
         capture = nargout > 2;
         if collectClearance
-            clearance = zeros(nSteps*opt.predictionSubsteps,n);
+            clearance = zeros(nSteps*opt.predictionSubsteps+double(recovery),n);
         end
         if nargin < 2
             feedbackBaseline = false(1,n);
@@ -233,6 +314,9 @@ end
             parts = zeros(10, n);
             prediction.minimumClearance = inf(1, n);
             prediction.peakSlip = zeros(1, n);
+            if isfield(opt,'corridorRecovery')
+                prediction.terminalPreviewClearance = nan(1,n);
+            end
             if ~isempty(wheelTolerance)
                 prediction.maxWheelResidual = zeros(1,n);
                 prediction.wheelRefinements = zeros(1,n);
@@ -264,7 +348,11 @@ end
                         x(:,updating),frontPreview(j),road,p,true);
                 end
                 [x, obs] = eclass7DoFStep(x, appliedRequest, frontPreview(j), road, p, dt, wheelTolerance);
-                stepClearance = road.halfWidth-eclassCorridorEdge(x,p);
+                if exactCorridor
+                    stepClearance = eclassRectClearance(x,road,p);
+                else
+                    stepClearance = road.halfWidth-eclassCorridorEdge(x,p);
+                end
                 node = (j-1)*opt.predictionSubsteps+k;
                 if collectClearance
                     clearance(node,:) = stepClearance;
@@ -312,6 +400,23 @@ end
             end
             prev = applied;
         end
+        if recovery && collectClearance
+            % Reserve room for motion toward either boundary beyond the last node.
+            terminal = x;
+            heading = x(10,:);
+            lateralRate = x(1,:).*sin(heading)+x(2,:).*cos(heading);
+            progressRate = (x(1,:).*cos(heading)-x(2,:).*sin(heading))./ ...
+                max(1-road.curvature*x(9,:),0.25);
+            remaining = max(hypot(x(1,:),x(2,:))-opt.stopSpeed,0);
+            duration = opt.corridorRecovery.terminal_s*min(remaining/p.absMinSpeed,1);
+            terminal(9,:) = x(9,:)+duration.*lateralRate;
+            terminal(10,:) = heading+duration.*(x(3,:)-road.curvature*progressRate);
+            clearance(end,:) = eclassRectClearance(terminal,road,p);
+            if capture
+                prediction.minimumClearance = min(prediction.minimumClearance,clearance(end,:));
+                prediction.terminalPreviewClearance = clearance(end,:);
+            end
+        end
         tail = max(hypot(x(1, :), x(2, :)).^2-opt.stopSpeed^2, 0) / (2*opt.tailDecel);
         distanceCost = opt.weights.distance .* (distance + tail) / opt.distanceScale;
         cost = cost + distanceCost;
@@ -336,9 +441,7 @@ end
         roadOver = max(clearanceReserve-clearance, 0) / opt.scales.ey;
         slipCeiling = min(0.35, max(0.11, 0.25 .* obs.mu + 1.2 .* abs(obs.alpha)));
         slipOver = max(obs.lambda - slipCeiling, 0) .* (obs.vxWheel > p.absMinSpeed);
-        rearRatio = (-p.b + p.mass*p.a/(p.L*p.Cr).*vx.^2) ./ ...
-            (p.a + p.mass*p.b/(p.L*p.Cf).*vx.^2);
-        rearRef = min(max(rearRatio .* front, -p.rearMax), p.rearMax);
+        rearRef = rearReference(vx,front);
         w = opt.weights;
         s = opt.scales;
         pathCost = w.path .* (x(9, :)/s.ey).^2;
@@ -353,5 +456,11 @@ end
         if nargout > 1
             parts = [pathCost; courseCost; betaCost; yawCost; rearCost; stabilityCost; corridorCost; slipCost];
         end
+    end
+
+    function reference = rearReference(vx, front)
+        ratio = (-p.b + p.mass*p.a/(p.L*p.Cr).*vx.^2) ./ ...
+            (p.a + p.mass*p.b/(p.L*p.Cf).*vx.^2);
+        reference = min(max(ratio.*front,-p.rearMax),p.rearMax);
     end
 end
